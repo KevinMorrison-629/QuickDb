@@ -161,6 +161,19 @@ namespace QDB
             return *this;
         }
 
+        /// @brief Sets a projection to limit the fields returned in the matching documents.
+        /// @param projection_doc A DocumentBuilder object defining the projection.
+        /// @return A reference to the current object for chaining.
+        FindAndModifyOptions &projection(const DocumentBuilder &projection_doc)
+        {
+            auto doc_view = projection_doc.build();
+            for (const auto &ele : doc_view.view())
+            {
+                _projection_builder.append(bsoncxx::builder::basic::kvp(ele.key(), ele.get_value()));
+            }
+            return *this;
+        }
+
         /// @brief If set to true, a new document is inserted if no document matches the filter.
         /// (Applies to find_one_and_update and find_one_and_replace).
         /// @param is_upsert True to enable upsert, false to disable.

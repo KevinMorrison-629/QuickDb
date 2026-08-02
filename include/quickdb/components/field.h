@@ -2,13 +2,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
-#include <map>
-#include <utility>
 
 // Include MongoDB C++ driver headers for BSON building.
 #include <bsoncxx/builder/basic/array.hpp>
@@ -20,216 +20,90 @@
 
 namespace QDB
 {
-    // Forward-declare Document for use in FieldValue templates
     class Document;
 
-    /// @brief Enumerates the possible BSON data types that a field can represent.
+    /// @brief Enumerates the BSON data types supported by FieldValue.
     enum class FieldType : uint8_t
     {
-        FT_ARRAY,         ///< Array type.
-        FT_BINARY,        ///< Binary data type.
-        FT_BOOLEAN,       ///< Boolean type.
-        FT_CODE,          ///< JavaScript code type.
-        FT_DATE,          ///< Date type.
-        FT_DECIMAL_128,   ///< Decimal128 type (high-precision number).
-        FT_DOUBLE,        ///< Double-precision floating-point type.
-        FT_INT_32,        ///< 32-bit integer type.
-        FT_INT_64,        ///< 64-bit integer type.
-        FT_MAXKEY,        ///< MaxKey type (internal MongoDB type).
-        FT_MINKEY,        ///< MinKey type (internal MongoDB type).
-        FT_NULL,          ///< Null type.
-        FT_OBJECT,        ///< Embedded document/object type.
-        FT_OBJECT_ID,     ///< ObjectId type (unique identifier).
-        FT_BSON_REG_EXPR, ///< Regular expression type.
-        FT_STRING,        ///< UTF-8 string type.
-        FT_BSON_SYMBOL,   ///< Symbol type (deprecated in BSON).
-        FT_TIMESTAMP,     ///< Timestamp type (internal MongoDB type).
-        FT_UNDEFINED,     ///< Undefined type.
+        FT_ARRAY,
+        FT_BINARY,
+        FT_BOOLEAN,
+        FT_DATE,
+        FT_DOUBLE,
+        FT_INT_32,
+        FT_INT_64,
+        FT_NULL,
+        FT_OBJECT,
+        FT_OBJECT_ID,
+        FT_STRING,
+        FT_TIMESTAMP,
+        FT_UNDEFINED,
     };
 
-    // Forward declaration for self-referential variant.
     struct FieldValue;
 
-    // --- SFINAE DETECTORS ---
-    // These helpers detect if a type has to_fields() or from_fields() methods.
-    // This allows us to support nested models without needing the full definition of QDB::Document here.
-
-    template <typename T, typename = void> struct has_to_fields : std::false_type
-    {
-    };
-
+    // SFINAE helpers for model serialization detection
+    template <typename T, typename = void> struct has_to_fields : std::false_type {};
     template <typename T>
-    struct has_to_fields<T, std::void_t<decltype(std::declval<const T>().to_fields())>> : std::true_type
-    {
-    };
+    struct has_to_fields<T, std::void_t<decltype(std::declval<const T>().to_fields())>> : std::true_type {};
 
-    template <typename T, typename = void> struct has_from_fields : std::false_type
-    {
-    };
-
+    template <typename T, typename = void> struct has_from_fields : std::false_type {};
     template <typename T>
     struct has_from_fields<T, std::void_t<decltype(std::declval<T &>().from_fields(
-                                  std::declval<std::unordered_map<std::string, FieldValue>>()))>> : std::true_type
-    {
-    };
-    // ------------------------
+                                  std::declval<std::unordered_map<std::string, FieldValue>>()))>> : std::true_type {};
 
-    /// @brief Metafunction to map C++ types to FieldType enum values.
-    /// @tparam T The C++ type to map.
-    template <typename T, typename = void> struct type_to_fieldtype; // General template
+    // C++ type to FieldType mapping traits
+    template <typename T, typename = void> struct type_to_fieldtype { static constexpr FieldType value = FieldType::FT_UNDEFINED; };
+    template <typename T> struct type_to_fieldtype<T, std::enable_if_t<std::is_enum_v<T>>> { static constexpr FieldType value = FieldType::FT_INT_32; };
+    template <typename T> struct type_to_fieldtype<T, std::enable_if_t<has_to_fields<T>::value>> { static constexpr FieldType value = FieldType::FT_OBJECT; };
+    template <> struct type_to_fieldtype<bool> { static constexpr FieldType value = FieldType::FT_BOOLEAN; };
+    template <> struct type_to_fieldtype<int32_t> { static constexpr FieldType value = FieldType::FT_INT_32; };
+    template <> struct type_to_fieldtype<int64_t> { static constexpr FieldType value = FieldType::FT_INT_64; };
+    template <> struct type_to_fieldtype<double> { static constexpr FieldType value = FieldType::FT_DOUBLE; };
+    template <> struct type_to_fieldtype<bsoncxx::oid> { static constexpr FieldType value = FieldType::FT_OBJECT_ID; };
+    template <> struct type_to_fieldtype<std::string> { static constexpr FieldType value = FieldType::FT_STRING; };
+    template <> struct type_to_fieldtype<const char *> { static constexpr FieldType value = FieldType::FT_STRING; };
+    template <> struct type_to_fieldtype<char *> { static constexpr FieldType value = FieldType::FT_STRING; };
+    template <> struct type_to_fieldtype<bsoncxx::types::b_timestamp> { static constexpr FieldType value = FieldType::FT_TIMESTAMP; };
+    template <> struct type_to_fieldtype<bsoncxx::types::b_date> { static constexpr FieldType value = FieldType::FT_DATE; };
+    template <> struct type_to_fieldtype<std::chrono::system_clock::time_point> { static constexpr FieldType value = FieldType::FT_DATE; };
+    template <> struct type_to_fieldtype<std::vector<FieldValue>> { static constexpr FieldType value = FieldType::FT_ARRAY; };
+    template <> struct type_to_fieldtype<std::unordered_map<std::string, FieldValue>> { static constexpr FieldType value = FieldType::FT_OBJECT; };
+    template <typename T> struct type_to_fieldtype<std::map<std::string, T>> { static constexpr FieldType value = FieldType::FT_OBJECT; };
+    template <typename T1, typename T2> struct type_to_fieldtype<std::pair<T1, T2>> { static constexpr FieldType value = FieldType::FT_ARRAY; };
+    template <> struct type_to_fieldtype<std::vector<uint8_t>> { static constexpr FieldType value = FieldType::FT_BINARY; };
 
-    /// @brief SFINAE specialization for enum types. All enums map to FT_INT_32.
-    template <typename T> struct type_to_fieldtype<T, std::enable_if_t<std::is_enum_v<T>>>
-    {
-        static constexpr FieldType value = FieldType::FT_INT_32;
-    };
+    using FieldVariant = std::variant<
+        std::vector<FieldValue>,                    // FT_ARRAY
+        std::vector<uint8_t>,                       // FT_BINARY
+        bool,                                       // FT_BOOLEAN
+        int32_t,                                    // FT_INT_32
+        int64_t,                                    // FT_INT_64
+        double,                                     // FT_DOUBLE
+        std::nullptr_t,                             // FT_NULL
+        bsoncxx::oid,                               // FT_OBJECT_ID
+        std::string,                                // FT_STRING
+        bsoncxx::types::b_date,                     // FT_DATE
+        bsoncxx::types::b_timestamp,                // FT_TIMESTAMP
+        std::unordered_map<std::string, FieldValue> // FT_OBJECT
+    >;
 
-    /// @brief SFINAE specialization for objects with to_fields (Nested Models).
-    template <typename T> struct type_to_fieldtype<T, std::enable_if_t<has_to_fields<T>::value>>
-    {
-        static constexpr FieldType value = FieldType::FT_OBJECT;
-    };
+    template <typename> struct is_std_vector : std::false_type {};
+    template <typename T, typename A> struct is_std_vector<std::vector<T, A>> : std::true_type {};
 
-    /// @brief Specialization of type_to_fieldtype for bool.
-    template <> struct type_to_fieldtype<bool>
-    {
-        static constexpr FieldType value = FieldType::FT_BOOLEAN;
-    };
-    /// @brief Specialization of type_to_fieldtype for int32_t.
-    template <> struct type_to_fieldtype<int32_t>
-    {
-        static constexpr FieldType value = FieldType::FT_INT_32;
-    };
-    /// @brief Specialization of type_to_fieldtype for int64_t.
-    template <> struct type_to_fieldtype<int64_t>
-    {
-        static constexpr FieldType value = FieldType::FT_INT_64;
-    };
-    /// @brief Specialization of type_to_fieldtype for double.
-    template <> struct type_to_fieldtype<double>
-    {
-        static constexpr FieldType value = FieldType::FT_DOUBLE;
-    };
-    /// @brief Specialization of type_to_fieldtype for bsoncxx::oid.
-    template <> struct type_to_fieldtype<bsoncxx::oid>
-    {
-        static constexpr FieldType value = FieldType::FT_OBJECT_ID;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::string.
-    template <> struct type_to_fieldtype<std::string>
-    {
-        static constexpr FieldType value = FieldType::FT_STRING;
-    };
-    /// @brief Specialization of type_to_fieldtype for const char*.
-    template <> struct type_to_fieldtype<const char *>
-    {
-        static constexpr FieldType value = FieldType::FT_STRING;
-    };
-    /// @brief Specialization of type_to_fieldtype for char*.
-    template <> struct type_to_fieldtype<char *>
-    {
-        static constexpr FieldType value = FieldType::FT_STRING;
-    };
-    /// @brief Specialization of type_to_fieldtype for bsoncxx::types::b_timestamp.
-    template <> struct type_to_fieldtype<bsoncxx::types::b_timestamp>
-    {
-        static constexpr FieldType value = FieldType::FT_TIMESTAMP;
-    };
-    /// @brief Specialization of type_to_fieldtype for bsoncxx::types::b_date.
-    template <> struct type_to_fieldtype<bsoncxx::types::b_date>
-    {
-        static constexpr FieldType value = FieldType::FT_DATE;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::chrono::system_clock::time_point.
-    template <> struct type_to_fieldtype<std::chrono::system_clock::time_point>
-    {
-        static constexpr FieldType value = FieldType::FT_DATE;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::vector<FieldValue>.
-    template <> struct type_to_fieldtype<std::vector<FieldValue>>
-    {
-        static constexpr FieldType value = FieldType::FT_ARRAY;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::unordered_map<std::string, FieldValue>.
-    template <> struct type_to_fieldtype<std::unordered_map<std::string, FieldValue>>
-    {
-        static constexpr FieldType value = FieldType::FT_OBJECT;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::map<std::string, T>.
-    template <typename T> struct type_to_fieldtype<std::map<std::string, T>>
-    {
-        static constexpr FieldType value = FieldType::FT_OBJECT;
-    };
-    /// @brief Specialization of type_to_fieldtype for std::pair<T1, T2>.
-    template <typename T1, typename T2> struct type_to_fieldtype<std::pair<T1, T2>>
-    {
-        static constexpr FieldType value = FieldType::FT_ARRAY;
-    };
-    template <> struct type_to_fieldtype<std::vector<uint8_t>>
-    {
-        static constexpr FieldType value = FieldType::FT_BINARY;
-    };
+    template <typename> struct is_std_map : std::false_type {};
+    template <typename K, typename V, typename C, typename A> struct is_std_map<std::map<K, V, C, A>> : std::true_type {};
 
-    /// @brief A std::variant type alias representing the possible C++ types a field can hold.
-    /// This variant is used by FieldValue to store the actual data.
-    /// It includes recursive types like std::vector<FieldValue> for arrays and
-    /// std::unordered_map<std::string, FieldValue> for nested objects.
-    using FieldVariant = std::variant<std::vector<FieldValue>,                    // For FT_ARRAY
-                                      std::vector<uint8_t>,                       // For FT_BINARY
-                                      bool,                                       // For FT_BOOLEAN
-                                      int32_t,                                    // For FT_INT_32
-                                      int64_t,                                    // For FT_INT_64
-                                      double,                                     // For FT_DOUBLE
-                                      std::nullptr_t,                             // For FT_NULL
-                                      bsoncxx::oid,                               // For FT_OBJECT_ID
-                                      std::string,                                // For FT_STRING, FT_CODE, etc.
-                                      bsoncxx::types::b_date,                     // For FT_DATE
-                                      bsoncxx::types::b_timestamp,                // For FT_TIMESTAMP
-                                      std::unordered_map<std::string, FieldValue> // For FT_OBJECT
-                                      >;
+    template <typename> struct is_std_pair : std::false_type {};
+    template <typename T1, typename T2> struct is_std_pair<std::pair<T1, T2>> : std::true_type {};
 
-    /// @brief Type trait to check if a type is a std::vector.
-    template <typename> struct is_std_vector : std::false_type
-    {
-    };
-    /// @brief Specialization of is_std_vector for std::vector.
-    template <typename T, typename A> struct is_std_vector<std::vector<T, A>> : std::true_type
-    {
-    };
-
-    /// @brief Type trait to check if a type is a std::map.
-    template <typename> struct is_std_map : std::false_type
-    {
-    };
-    template <typename K, typename V, typename C, typename A> struct is_std_map<std::map<K, V, C, A>> : std::true_type
-    {
-    };
-
-    /// @brief Type trait to check if a type is a std::pair.
-    template <typename> struct is_std_pair : std::false_type
-    {
-    };
-    template <typename T1, typename T2> struct is_std_pair<std::pair<T1, T2>> : std::true_type
-    {
-    };
-
-    /// @brief Represents a BSON-like field, containing both its type and its value.
-    /// This struct is used to build and parse BSON documents in a more type-safe manner
-    /// before converting to/from the bsoncxx library's representations.
+    /// @brief Represents a BSON field value using std::variant.
     struct FieldValue
     {
-        /// @brief Default constructor. Initializes type to an undefined state and value to default.
         FieldValue() = default;
-        /// @brief Default destructor.
         ~FieldValue() = default;
-        /// @brief Constructs a FieldValue with a specific type and value.
-        /// @param _type The FieldType of this field.
-        /// @param _val The FieldVariant holding the actual data for this field.
         FieldValue(const FieldType &_type, const FieldVariant &_val) : type(_type), value(_val) {}
 
-        /// @brief Template constructor for creating a FieldValue from a raw C++ type.
-        /// @tparam T The type of the value.
-        /// @param val The value to store.
         template <typename T, typename = std::enable_if_t<!std::is_same_v<std::decay_t<T>, FieldValue>>>
         FieldValue(const T &val)
         {
@@ -242,8 +116,6 @@ namespace QDB
             }
             else if constexpr (has_to_fields<DecayedT>::value)
             {
-                // This detects nested models (QDB::Model<T> or similar) via SFINAE
-                // and serializes them into a map for storage.
                 value = val.to_fields();
             }
             else
@@ -252,19 +124,13 @@ namespace QDB
             }
         }
 
-        /// @brief Constructs a FieldValue from a std::chrono::system_clock::time_point, converting it to a b_date.
-        /// @param tp The time point to store.
         FieldValue(const std::chrono::system_clock::time_point &tp)
-            : type(FieldType::FT_DATE), value(bsoncxx::types::b_date{tp})
-        {
-        }
+            : type(FieldType::FT_DATE), value(bsoncxx::types::b_date{tp}) {}
 
         FieldValue(const std::vector<uint8_t> &vec) : type(FieldType::FT_BINARY), value(vec) {}
 
-        /// @brief Template constructor to automatically handle std::vector<T>.
-        /// @tparam T The inner type of the vector.
-        /// @param vec The vector of values.
-        template <typename T> FieldValue(const std::vector<T> &vec) : type(FieldType::FT_ARRAY)
+        template <typename T>
+        FieldValue(const std::vector<T> &vec) : type(FieldType::FT_ARRAY)
         {
             std::vector<FieldValue> fv_vector;
             fv_vector.reserve(vec.size());
@@ -279,10 +145,11 @@ namespace QDB
                     fv_vector.emplace_back(item);
                 }
             }
-            value = fv_vector;
+            value = std::move(fv_vector);
         }
 
-        template <typename T> FieldValue(const std::map<std::string, T> &map_in) : type(FieldType::FT_OBJECT)
+        template <typename T>
+        FieldValue(const std::map<std::string, T> &map_in) : type(FieldType::FT_OBJECT)
         {
             std::unordered_map<std::string, FieldValue> fv_map;
             for (const auto &[key, item] : map_in)
@@ -296,21 +163,19 @@ namespace QDB
                     fv_map.emplace(key, FieldValue(item));
                 }
             }
-            value = fv_map;
+            value = std::move(fv_map);
         }
 
-        template <typename T1, typename T2> FieldValue(const std::pair<T1, T2> &pair_in) : type(FieldType::FT_ARRAY)
+        template <typename T1, typename T2>
+        FieldValue(const std::pair<T1, T2> &pair_in) : type(FieldType::FT_ARRAY)
         {
             std::vector<FieldValue> fv_vector;
             fv_vector.reserve(2);
-            fv_vector.push_back(FieldValue(pair_in.first));
-            fv_vector.push_back(FieldValue(pair_in.second));
-            value = fv_vector;
+            fv_vector.emplace_back(pair_in.first);
+            fv_vector.emplace_back(pair_in.second);
+            value = std::move(fv_vector);
         }
 
-        /// @brief Template method to get the value as a specific type T.
-        /// @tparam T The desired type.
-        /// @return The value cast to type T. Returns a default-constructed T on failure.
         template <typename T> T as() const
         {
             if constexpr (std::is_same_v<T, FieldValue>)
@@ -319,117 +184,89 @@ namespace QDB
             }
             else if constexpr (std::is_same_v<T, std::vector<uint8_t>>)
             {
-                if (type != FieldType::FT_BINARY)
-                    return T{};
-                try
-                {
-                    return std::get<std::vector<uint8_t>>(value);
-                }
-                catch (...)
-                {
-                    return T{};
-                }
+                if (const auto *p = std::get_if<std::vector<uint8_t>>(&value)) return *p;
+                return T{};
             }
             else if constexpr (is_std_vector<T>::value)
             {
                 using U = typename T::value_type;
-                if (type != FieldType::FT_ARRAY)
-                    return T{};
-                const auto &fv_vector = std::get<std::vector<FieldValue>>(value);
-                T result_vector;
-                result_vector.reserve(fv_vector.size());
-                for (const auto &fv_item : fv_vector)
+                if (const auto *vec = std::get_if<std::vector<FieldValue>>(&value))
                 {
-                    result_vector.push_back(fv_item.as<U>());
+                    T result_vector;
+                    result_vector.reserve(vec->size());
+                    for (const auto &fv_item : *vec)
+                    {
+                        result_vector.push_back(fv_item.as<U>());
+                    }
+                    return result_vector;
                 }
-                return result_vector;
+                return T{};
             }
             else if constexpr (is_std_map<T>::value)
             {
                 using V = typename T::mapped_type;
-                if (type != FieldType::FT_OBJECT)
-                    return T{};
-                const auto &fv_map = std::get<std::unordered_map<std::string, FieldValue>>(value);
-                T result_map;
-                for (const auto &[k, v] : fv_map)
+                if (const auto *map = std::get_if<std::unordered_map<std::string, FieldValue>>(&value))
                 {
-                    result_map[k] = v.as<V>();
+                    T result_map;
+                    for (const auto &[k, v] : *map)
+                    {
+                        result_map[k] = v.as<V>();
+                    }
+                    return result_map;
                 }
-                return result_map;
+                return T{};
             }
             else if constexpr (is_std_pair<T>::value)
             {
                 using T1 = typename T::first_type;
                 using T2 = typename T::second_type;
-                if (type != FieldType::FT_ARRAY)
-                    return T{};
-                const auto &fv_vector = std::get<std::vector<FieldValue>>(value);
-                T result_pair;
-                if (fv_vector.size() >= 1) result_pair.first = fv_vector[0].as<T1>();
-                if (fv_vector.size() >= 2) result_pair.second = fv_vector[1].as<T2>();
-                return result_pair;
+                if (const auto *vec = std::get_if<std::vector<FieldValue>>(&value))
+                {
+                    T result_pair;
+                    if (vec->size() >= 1) result_pair.first = (*vec)[0].as<T1>();
+                    if (vec->size() >= 2) result_pair.second = (*vec)[1].as<T2>();
+                    return result_pair;
+                }
+                return T{};
             }
             else if constexpr (has_from_fields<T>::value)
             {
-                // Deserialize nested object
-                if (type != FieldType::FT_OBJECT)
-                    return T{};
-                const auto &map = std::get<std::unordered_map<std::string, FieldValue>>(value);
-                T doc;
-                doc.from_fields(map);
-                return doc;
+                if (const auto *map = std::get_if<std::unordered_map<std::string, FieldValue>>(&value))
+                {
+                    T doc;
+                    doc.from_fields(*map);
+                    return doc;
+                }
+                return T{};
             }
             else if constexpr (std::is_enum_v<T>)
             {
-                if (type != FieldType::FT_INT_32)
-                    return T{};
-                try
+                if (const auto *v = std::get_if<int32_t>(&value))
                 {
-                    if (std::holds_alternative<int32_t>(value))
-                    {
-                        return static_cast<T>(std::get<int32_t>(value));
-                    }
-                }
-                catch (...)
-                {
+                    return static_cast<T>(*v);
                 }
                 return T{};
             }
             else if constexpr (std::is_same_v<T, std::chrono::system_clock::time_point>)
             {
-                if (type != FieldType::FT_DATE)
-                    return T{};
-                try
+                if (const auto *v = std::get_if<bsoncxx::types::b_date>(&value))
                 {
-                    if (std::holds_alternative<bsoncxx::types::b_date>(value))
-                    {
-                        return std::get<bsoncxx::types::b_date>(value);
-                    }
-                }
-                catch (...)
-                {
+                    return *v;
                 }
                 return T{};
             }
             else
             {
-                try
-                {
-                    if (std::holds_alternative<T>(value))
-                        return std::get<T>(value);
-                }
-                catch (...)
-                {
-                }
+                if (const auto *p = std::get_if<T>(&value))
+                    return *p;
                 return T{};
             }
         }
 
-        FieldType type = FieldType::FT_UNDEFINED; ///< The BSON type of the field.
-        FieldVariant value;                       ///< The actual value of the field, stored in a variant.
+        FieldType type = FieldType::FT_UNDEFINED;
+        FieldVariant value;
     };
 
-    /// @brief Equality operator for FieldValue.
     inline bool operator==(const FieldValue &lhs, const FieldValue &rhs)
     {
         if (lhs.type != rhs.type)
@@ -437,174 +274,97 @@ namespace QDB
         return lhs.value == rhs.value;
     }
 
-    //---------------------------------------------------------------
-    // Helper functions for converting FieldValue to BSON.
-    //---------------------------------------------------------------
-    // Forward declarations for recursive calls
+    // Forward declarations for recursive BSON visitor functions
     static void AppendToDocument(bsoncxx::builder::basic::document &doc, const std::string &key, const FieldValue &fv);
     static void AppendToArray(bsoncxx::builder::basic::array &arr, const FieldValue &fv);
-    template <typename BsonElement> static FieldValue fromBsonElement(const BsonElement &element);
 
-    /// @brief Appends a FieldValue to a BSON array builder.
-    static void AppendToArray(bsoncxx::builder::basic::array &arr, const FieldValue &fv)
+    // C++17 std::visit Visitor for BSON document appending (Zero memory copies)
+    struct BsonDocumentVisitor
     {
-        using namespace bsoncxx::builder::basic;
-        switch (fv.type)
-        {
-        case FieldType::FT_BOOLEAN:
-            arr.append(std::get<bool>(fv.value));
-            break;
-        case FieldType::FT_INT_32:
-            arr.append(std::get<int32_t>(fv.value));
-            break;
-        case FieldType::FT_INT_64:
-            arr.append(std::get<int64_t>(fv.value));
-            break;
-        case FieldType::FT_DOUBLE:
-            arr.append(std::get<double>(fv.value));
-            break;
-        case FieldType::FT_NULL:
-            arr.append(bsoncxx::types::b_null{});
-            break;
-        case FieldType::FT_STRING:
-            arr.append(std::get<std::string>(fv.value));
-            break;
-        case FieldType::FT_OBJECT_ID:
-            arr.append(std::get<bsoncxx::oid>(fv.value));
-            break;
-        case FieldType::FT_DATE:
-            arr.append(std::get<bsoncxx::types::b_date>(fv.value));
-            break;
-        case FieldType::FT_TIMESTAMP:
-            arr.append(std::get<bsoncxx::types::b_timestamp>(fv.value));
-            break;
-        case FieldType::FT_BINARY:
-        {
-            const auto &vec = std::get<std::vector<uint8_t>>(fv.value);
-            arr.append(
-                bsoncxx::types::b_binary{bsoncxx::binary_sub_type::k_binary, static_cast<uint32_t>(vec.size()), vec.data()});
-            break;
-        }
+        bsoncxx::builder::basic::document &doc;
+        const std::string &key;
 
-        case FieldType::FT_OBJECT:
+        void operator()(bool v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(int32_t v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(int64_t v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(double v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(std::nullptr_t) const { doc.append(bsoncxx::builder::basic::kvp(key, bsoncxx::types::b_null{})); }
+        void operator()(const std::string &v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(const bsoncxx::oid &v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(const bsoncxx::types::b_date &v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(const bsoncxx::types::b_timestamp &v) const { doc.append(bsoncxx::builder::basic::kvp(key, v)); }
+        void operator()(const std::vector<uint8_t> &v) const
         {
-            document sub_doc{};
-            auto map = std::get<std::unordered_map<std::string, FieldValue>>(fv.value);
-            for (const auto &[sub_key, sub_value] : map)
+            doc.append(bsoncxx::builder::basic::kvp(key, bsoncxx::types::b_binary{bsoncxx::binary_sub_type::k_binary, static_cast<uint32_t>(v.size()), v.data()}));
+        }
+        void operator()(const std::unordered_map<std::string, FieldValue> &map) const
+        {
+            bsoncxx::builder::basic::document sub_doc{};
+            for (const auto &[sub_key, sub_val] : map)
             {
-                AppendToDocument(sub_doc, sub_key, sub_value);
+                AppendToDocument(sub_doc, sub_key, sub_val);
+            }
+            doc.append(bsoncxx::builder::basic::kvp(key, sub_doc.view()));
+        }
+        void operator()(const std::vector<FieldValue> &vec) const
+        {
+            bsoncxx::builder::basic::array sub_arr{};
+            for (const auto &item : vec)
+            {
+                AppendToArray(sub_arr, item);
+            }
+            doc.append(bsoncxx::builder::basic::kvp(key, sub_arr.view()));
+        }
+    };
+
+    // C++17 std::visit Visitor for BSON array appending (Zero memory copies)
+    struct BsonArrayVisitor
+    {
+        bsoncxx::builder::basic::array &arr;
+
+        void operator()(bool v) const { arr.append(v); }
+        void operator()(int32_t v) const { arr.append(v); }
+        void operator()(int64_t v) const { arr.append(v); }
+        void operator()(double v) const { arr.append(v); }
+        void operator()(std::nullptr_t) const { arr.append(bsoncxx::types::b_null{}); }
+        void operator()(const std::string &v) const { arr.append(v); }
+        void operator()(const bsoncxx::oid &v) const { arr.append(v); }
+        void operator()(const bsoncxx::types::b_date &v) const { arr.append(v); }
+        void operator()(const bsoncxx::types::b_timestamp &v) const { arr.append(v); }
+        void operator()(const std::vector<uint8_t> &v) const
+        {
+            arr.append(bsoncxx::types::b_binary{bsoncxx::binary_sub_type::k_binary, static_cast<uint32_t>(v.size()), v.data()});
+        }
+        void operator()(const std::unordered_map<std::string, FieldValue> &map) const
+        {
+            bsoncxx::builder::basic::document sub_doc{};
+            for (const auto &[sub_key, sub_val] : map)
+            {
+                AppendToDocument(sub_doc, sub_key, sub_val);
             }
             arr.append(sub_doc.view());
-            break;
         }
-        case FieldType::FT_ARRAY:
+        void operator()(const std::vector<FieldValue> &vec) const
         {
-            array sub_arr{};
-            auto vec = std::get<std::vector<FieldValue>>(fv.value);
+            bsoncxx::builder::basic::array sub_arr{};
             for (const auto &item : vec)
             {
                 AppendToArray(sub_arr, item);
             }
             arr.append(sub_arr.view());
-            break;
         }
-        default:
-            arr.append(bsoncxx::types::b_null{});
-            break;
-        }
-    }
+    };
 
-    /// @brief Appends a key-FieldValue pair to a BSON document builder.
     static void AppendToDocument(bsoncxx::builder::basic::document &doc, const std::string &key, const FieldValue &fv)
     {
-        using namespace bsoncxx::builder::basic;
-
-        switch (fv.type)
-        {
-        case FieldType::FT_BOOLEAN:
-        {
-            doc.append(kvp(key, std::get<bool>(fv.value)));
-            break;
-        }
-        case FieldType::FT_INT_32:
-        {
-            doc.append(kvp(key, std::get<int32_t>(fv.value)));
-            break;
-        }
-        case FieldType::FT_INT_64:
-        {
-            doc.append(kvp(key, std::get<int64_t>(fv.value)));
-            break;
-        }
-        case FieldType::FT_DOUBLE:
-        {
-            doc.append(kvp(key, std::get<double>(fv.value)));
-            break;
-        }
-        case FieldType::FT_NULL:
-        {
-            doc.append(kvp(key, bsoncxx::types::b_null{}));
-            break;
-        }
-        case FieldType::FT_STRING:
-        {
-            doc.append(kvp(key, std::get<std::string>(fv.value)));
-            break;
-        }
-        case FieldType::FT_OBJECT_ID:
-        {
-            doc.append(kvp(key, std::get<bsoncxx::oid>(fv.value)));
-            break;
-        }
-        case FieldType::FT_DATE:
-        {
-            doc.append(kvp(key, std::get<bsoncxx::types::b_date>(fv.value)));
-            break;
-        }
-        case FieldType::FT_TIMESTAMP:
-        {
-            doc.append(kvp(key, std::get<bsoncxx::types::b_timestamp>(fv.value)));
-            break;
-        }
-        case FieldType::FT_BINARY:
-        {
-            const auto &vec = std::get<std::vector<uint8_t>>(fv.value);
-            doc.append(kvp(key, bsoncxx::types::b_binary{bsoncxx::binary_sub_type::k_binary,
-                                                         static_cast<uint32_t>(vec.size()), vec.data()}));
-            break;
-        }
-
-        case FieldType::FT_OBJECT:
-        {
-            document sub_doc{};
-            auto map = std::get<std::unordered_map<std::string, FieldValue>>(fv.value);
-            for (const auto &[sub_key, sub_value] : map)
-            {
-                AppendToDocument(sub_doc, sub_key, sub_value);
-            }
-            doc.append(kvp(key, sub_doc.view()));
-            break;
-        }
-        case FieldType::FT_ARRAY:
-        {
-            array sub_arr{};
-            auto vec = std::get<std::vector<FieldValue>>(fv.value);
-            for (const auto &item : vec)
-            {
-                AppendToArray(sub_arr, item);
-            }
-            doc.append(kvp(key, sub_arr.view()));
-            break;
-        }
-        default:
-        {
-            doc.append(kvp(key, bsoncxx::types::b_null{}));
-            break;
-        }
-        }
+        std::visit(BsonDocumentVisitor{doc, key}, fv.value);
     }
 
-    /// @brief Converts any BSON element to a FieldValue.
+    static void AppendToArray(bsoncxx::builder::basic::array &arr, const FieldValue &fv)
+    {
+        std::visit(BsonArrayVisitor{arr}, fv.value);
+    }
+
     template <typename BsonElement> static FieldValue fromBsonElement(const BsonElement &element)
     {
         FieldValue fv;
@@ -650,7 +410,6 @@ namespace QDB
             fv.value = std::vector<uint8_t>(ptr, ptr + bin.size);
             break;
         }
-
         case bsoncxx::type::k_document:
         {
             fv.type = FieldType::FT_OBJECT;
@@ -659,7 +418,7 @@ namespace QDB
             {
                 map[static_cast<std::string>(inner_element.key())] = fromBsonElement(inner_element);
             }
-            fv.value = map;
+            fv.value = std::move(map);
             break;
         }
         case bsoncxx::type::k_array:
@@ -670,7 +429,7 @@ namespace QDB
             {
                 vec.push_back(fromBsonElement(inner_element));
             }
-            fv.value = vec;
+            fv.value = std::move(vec);
             break;
         }
         default:

@@ -1,172 +1,131 @@
 #pragma once
 
+#include "quickdb/components/exception.h"
 #include "quickdb/components/field.h"
 
 #include <bsoncxx/json.hpp>
 #include <bsoncxx/oid.hpp>
-#include <iomanip>
-#include <iostream>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 namespace QDB
 {
-    // forward declare the Collection class
     template <typename T> class Collection;
 
-    /// @brief Base class for all document models.
+    /// @brief Abstract base class providing MongoDB identity (_id) and serialization interfaces.
     class Document
     {
     public:
         virtual ~Document() = default;
 
-        /// @brief User must implement this to convert their class members into a map of FieldValues.
-        /// @return A map of field names to FieldValue objects.
+        /// @brief Converts class members into a map of FieldValues for serialization.
         virtual std::unordered_map<std::string, FieldValue> to_fields() const = 0;
 
-        /// @brief User must implement this to populate their class members from a map of FieldValues.
-        /// @param fields The map of fields from the database.
+        /// @brief Populates class members from a map of FieldValues for deserialization.
         virtual void from_fields(const std::unordered_map<std::string, FieldValue> &fields) = 0;
 
         /// @brief Gets the document's ObjectId as a hex string.
-        /// @return The 24-character hex string representation of the _id.
         std::string get_id_str() const { return _id.to_string(); }
 
         /// @brief Gets the document's raw bsoncxx::oid object.
-        /// @return The bsoncxx::oid object for this document.
         bsoncxx::oid get_id() const { return _id; }
 
-        /// @brief Serializes the document to a JSON string using bsoncxx built-ins.
-        ///
-        /// This eliminates the need for an external JSON dependency (like nlohmann).
-        /// If you need a JSON object, parse this string with your preferred library.
-        /// @return JSON string representing the document data.
+        /// @brief Serializes the document to a native JSON string.
         std::string to_json() const
         {
             bsoncxx::builder::basic::document builder;
-
-            // Add _id first
             builder.append(bsoncxx::builder::basic::kvp("_id", get_id()));
 
-            // Add all other fields
             auto fields = to_fields();
             for (const auto &pair : fields)
             {
-                // Reuse the helper logic from field.h
                 QDB::AppendToDocument(builder, pair.first, pair.second);
             }
 
-            // Use the driver's native to_json functionality
             return bsoncxx::to_json(builder.view());
-        };
+        }
 
         template <typename T> friend class Collection;
 
     protected:
         friend class Collection<Document>;
-        template <typename T> friend class Collection;
 
         /// @brief The document's unique identifier, managed by the library.
         bsoncxx::oid _id;
     };
 
-    /// @brief Helper to safely get a field and deserialize it into an output variable.
+    /**
+     * @brief CRTP template base class using static schema reflection for zero-boilerplate serialization.
+     * @tparam Derived The model class inheriting from Model (CRTP pattern).
+     */
+    template <typename Derived> class Model : public Document
+    {
+    public:
+        std::unordered_map<std::string, FieldValue> to_fields() const override
+        {
+            std::unordered_map<std::string, FieldValue> fields;
+            auto serializer = [&](const std::string &name, const auto &value) { fields[name] = FieldValue(value); };
+            Derived::schema(static_cast<const Derived &>(*this), serializer);
+            return fields;
+        }
+
+        void from_fields(const std::unordered_map<std::string, FieldValue> &fields) override
+        {
+            auto deserializer = [&](const std::string &name, auto &member)
+            {
+                auto it = fields.find(name);
+                if (it != fields.end())
+                {
+                    member = it->second.template as<std::decay_t<decltype(member)>>();
+                }
+            };
+            Derived::schema(static_cast<Derived &>(*this), deserializer);
+        }
+    };
+
+    /// @brief Helper to safely extract a field from a field map.
     template <typename T>
     bool get_field(const std::unordered_map<std::string, FieldValue> &fields, const std::string &key, T &out_val)
     {
         auto it = fields.find(key);
         if (it != fields.end())
         {
-            out_val = it->second.as<T>();
+            out_val = it->second.template as<T>();
             return true;
         }
-
         return false;
     }
 
-    // Forward declaration for the recursive helper
-    void print_field_value(const FieldValue &fv, int indent_level);
-
-    /// @brief Prints a key-value pair with proper indentation.
-    inline void print_kv_pair(const std::string &key, const FieldValue &fv, int indent_level)
+    /// @brief Resolves a C++ member variable pointer to its BSON field name using static schema reflection.
+    template <typename Class, typename MemberType>
+    inline std::string get_field_name(MemberType Class::*member_ptr)
     {
-        std::cout << std::string(indent_level * 2, ' ') << std::left << std::setw(20) << ("\"" + key + "\":");
-        print_field_value(fv, indent_level);
-        std::cout << "\n";
-    }
+        static_assert(std::is_base_of_v<Document, Class>, "Class must inherit from QDB::Document or QDB::Model<Class>");
 
-    /// @brief Recursively prints the content of a FieldValue.
-    inline void print_field_value(const FieldValue &fv, int indent_level)
-    {
-        switch (fv.type)
-        {
-        case FieldType::FT_OBJECT:
-        {
-            const auto &map = std::get<std::unordered_map<std::string, FieldValue>>(fv.value);
-            std::cout << "{\n";
-            for (const auto &[key, value] : map)
+        Class dummy{};
+        std::string matched_name;
+
+        auto visitor = [&](const std::string &name, const auto &member) {
+            using MemberTypeDecayed = std::decay_t<MemberType>;
+            using FieldTypeDecayed = std::decay_t<decltype(member)>;
+            if constexpr (std::is_same_v<MemberTypeDecayed, FieldTypeDecayed>)
             {
-                print_kv_pair(key, value, indent_level + 1);
+                if (std::addressof(member) == std::addressof(dummy.*member_ptr))
+                {
+                    matched_name = name;
+                }
             }
-            std::cout << std::string(indent_level * 2, ' ') << "}";
-            break;
-        }
-        case FieldType::FT_ARRAY:
-        {
-            const auto &vec = std::get<std::vector<FieldValue>>(fv.value);
-            std::cout << "[\n";
-            for (const auto &item : vec)
-            {
-                std::cout << std::string((indent_level + 1) * 2, ' ');
-                print_field_value(item, indent_level + 1);
-                std::cout << ",\n";
-            }
-            std::cout << std::string(indent_level * 2, ' ') << "]";
-            break;
-        }
-        case FieldType::FT_STRING:
-            std::cout << "\"" << fv.as<std::string>() << "\"";
-            break;
-        case FieldType::FT_OBJECT_ID:
-            std::cout << "ObjectId(\"" << fv.as<bsoncxx::oid>().to_string() << "\")";
-            break;
-        case FieldType::FT_INT_32:
-            std::cout << fv.as<int32_t>();
-            break;
-        case FieldType::FT_INT_64:
-            std::cout << fv.as<int64_t>();
-            break;
-        case FieldType::FT_DOUBLE:
-            std::cout << fv.as<double>();
-            break;
-        case FieldType::FT_BOOLEAN:
-            std::cout << (fv.as<bool>() ? "true" : "false");
-            break;
-        case FieldType::FT_NULL:
-            std::cout << "null";
-            break;
-        default:
-            std::cout << "[Unsupported Type]";
-            break;
-        }
-    }
+        };
 
-    /// @brief A generic template function to print any QDB::Document subclass.
-    template <typename T> void print_document(const T &doc)
-    {
-        static_assert(std::is_base_of_v<Document, T>, "T must be a subclass of QDB::Document");
-        std::cout << "{\n";
-        print_kv_pair("_id", doc.get_id(), 1);
+        Class::schema(dummy, visitor);
 
-        auto fields = doc.to_fields();
-        for (const auto &[key, value] : fields)
+        if (matched_name.empty())
         {
-            if (key == "_id")
-                continue; // Already printed
-            print_kv_pair(key, value, 1);
+            throw QDB::Exception("Member pointer field was not found in model schema reflection.");
         }
-        std::cout << "}\n" << std::endl;
+        return matched_name;
     }
 
 } // namespace QDB

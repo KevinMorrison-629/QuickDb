@@ -5,9 +5,11 @@
 #include <bsoncxx/oid.hpp>
 #include <bsoncxx/types.hpp>
 #include <bsoncxx/types/bson_value/value.hpp>
+#include <mongocxx/client.hpp>
 #include <mongocxx/gridfs/bucket.hpp>
 #include <mongocxx/pool.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -19,12 +21,14 @@ namespace QDB
     class GridFSBucket
     {
     public:
-        /// @brief Constructs a GridFSBucket handler. This is typically created via Database::get_gridfs_bucket().
-        /// @param client_entry A unique_ptr to the connection pool entry.
-        /// @param bucket The underlying mongocxx bucket handle.
-        GridFSBucket(std::unique_ptr<mongocxx::pool::entry> client_entry, mongocxx::gridfs::bucket bucket)
-            : _client_entry(std::move(client_entry)), _bucket(std::move(bucket))
+        /// @brief Constructs a GridFSBucket handler bound to a pool.
+        GridFSBucket(mongocxx::pool *pool, std::string db_name, std::string bucket_name = "fs")
+            : _pool(pool), _db_name(std::move(db_name)), _bucket_name(std::move(bucket_name))
         {
+            if (!_pool)
+            {
+                throw QDB::Exception("Invalid database pool for GridFSBucket.");
+            }
         }
 
         /// @brief Uploads a file from the local filesystem to GridFS using streams.
@@ -35,22 +39,29 @@ namespace QDB
         {
             try
             {
+                auto client_entry = _pool->acquire();
+                auto db = (*client_entry)[_db_name];
+
+                mongocxx::options::gridfs::bucket bucket_options;
+                bucket_options.bucket_name(_bucket_name);
+
+                auto bucket = db.gridfs_bucket(bucket_options);
+
                 std::ifstream source_stream(source_path, std::ios::binary);
                 if (!source_stream)
                 {
                     throw QDB::Exception("GridFS upload failed: could not open source file '" + source_path + "'.");
                 }
 
-                auto uploader = _bucket.open_upload_stream(filename);
-                char buffer[4096];
-                while (source_stream.read(buffer, sizeof(buffer)))
+                auto uploader = bucket.open_upload_stream(filename);
+                char buffer[65536];
+                while (source_stream.read(buffer, sizeof(buffer)) || source_stream.gcount() > 0)
                 {
                     uploader.write(reinterpret_cast<const std::uint8_t *>(buffer), source_stream.gcount());
-                }
-                // Write any remaining bytes from the last read
-                if (source_stream.gcount() > 0)
-                {
-                    uploader.write(reinterpret_cast<const std::uint8_t *>(buffer), source_stream.gcount());
+                    if (source_stream.eof())
+                    {
+                        break;
+                    }
                 }
 
                 auto result = uploader.close();
@@ -69,18 +80,25 @@ namespace QDB
         {
             try
             {
+                auto client_entry = _pool->acquire();
+                auto db = (*client_entry)[_db_name];
+
+                mongocxx::options::gridfs::bucket bucket_options;
+                bucket_options.bucket_name(_bucket_name);
+
+                auto bucket = db.gridfs_bucket(bucket_options);
+
                 std::ofstream destination_stream(destination_path, std::ios::binary);
                 if (!destination_stream)
                 {
-                    throw QDB::Exception("GridFS download failed: could not open destination file '" + destination_path +
-                                         "'.");
+                    throw QDB::Exception("GridFS download failed: could not open destination file '" + destination_path + "'.");
                 }
 
                 bsoncxx::types::bson_value::value oid_value(bsoncxx::types::b_oid{file_id});
-                auto downloader = _bucket.open_download_stream(oid_value.view());
+                auto downloader = bucket.open_download_stream(oid_value.view());
                 auto file_length = downloader.file_length();
                 std::int64_t bytes_read = 0;
-                std::uint8_t buffer[4096];
+                std::uint8_t buffer[65536];
 
                 while (bytes_read < file_length)
                 {
@@ -92,8 +110,7 @@ namespace QDB
             }
             catch (const std::exception &e)
             {
-                throw QDB::Exception("GridFS download failed for file ID '" + file_id.to_string() +
-                                     "': " + std::string(e.what()));
+                throw QDB::Exception("GridFS download failed for file ID '" + file_id.to_string() + "': " + std::string(e.what()));
             }
         }
 
@@ -103,21 +120,27 @@ namespace QDB
         {
             try
             {
+                auto client_entry = _pool->acquire();
+                auto db = (*client_entry)[_db_name];
+
+                mongocxx::options::gridfs::bucket bucket_options;
+                bucket_options.bucket_name(_bucket_name);
+
+                auto bucket = db.gridfs_bucket(bucket_options);
+
                 bsoncxx::types::bson_value::value oid_value(bsoncxx::types::b_oid{file_id});
-                _bucket.delete_file(oid_value.view());
+                bucket.delete_file(oid_value.view());
             }
             catch (const std::exception &e)
             {
-                throw QDB::Exception("GridFS delete failed for file ID '" + file_id.to_string() +
-                                     "': " + std::string(e.what()));
+                throw QDB::Exception("GridFS delete failed for file ID '" + file_id.to_string() + "': " + std::string(e.what()));
             }
         }
 
     private:
-        /// @brief This unique_ptr owns the client connection, keeping it alive.
-        std::unique_ptr<mongocxx::pool::entry> _client_entry;
-
-        /// @brief The bucket handle itself. It is dependent on the client from _client_entry.
-        mongocxx::gridfs::bucket _bucket;
+        mongocxx::pool *_pool = nullptr;
+        std::string _db_name;
+        std::string _bucket_name;
     };
 } // namespace QDB
+

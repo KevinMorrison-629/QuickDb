@@ -6,13 +6,16 @@
 #include "quickdb/components/field.h"
 #include "quickdb/components/options.h"
 #include "quickdb/components/query.h"
+#include "quickdb/components/session.h"
 #include "quickdb/components/update.h"
 
 // Standard library includes
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // MongoDB C++ driver includes
@@ -32,54 +35,43 @@
 #include <mongocxx/result/insert_one.hpp>
 #include <mongocxx/result/update.hpp>
 
-// Forward-declare client_session
-namespace mongocxx
-{
-    class client_session;
-}
-
 namespace QDB
 {
-    /// @brief A template class providing a type-safe wrapper around a mongocxx::collection.
-    /// @tparam T A class that inherits from QDB::Document.
+    /// @brief A template class providing a type-safe wrapper around a MongoDB collection.
+    /// Supports both standalone operations and transactional session operations.
+    /// @tparam T A class that inherits from QDB::Document or QDB::Model<T>.
     template <typename T> class Collection
     {
-        static_assert(std::is_base_of_v<Document, T>, "Template argument T must be a subclass of QDB::Document");
+        static_assert(std::is_base_of_v<Document, T>, "Template argument T must be a subclass of QDB::Document or QDB::Model<T>");
 
     public:
-        /// @brief Constructs a Collection handler.
-        /// @param client_entry A unique_ptr to the connection pool entry.
-        /// @param collection_handle The underlying mongocxx collection handle.
-        Collection(std::unique_ptr<mongocxx::pool::entry> client_entry, mongocxx::collection collection_handle)
-            : _client_entry(std::move(client_entry)), _collection_handle(std::move(collection_handle))
+        /// @brief Primary constructor specifying pool/session, db_name, and collection_name.
+        Collection(mongocxx::pool *pool, std::string db_name, std::string collection_name, Session *session = nullptr)
+            : _pool(pool), _db_name(std::move(db_name)), _collection_name(std::move(collection_name)), _session(session)
+        {
+        }
+
+        /// @brief Constructor bound to a Session (backward compatibility).
+        Collection(Session &session, mongocxx::collection collection_handle)
+            : _pool(nullptr), _db_name(collection_handle.name().to_string()), _collection_name(collection_handle.name().to_string()), _session(&session), _legacy_collection(std::move(collection_handle))
         {
         }
 
         /// @brief Creates a single document in the collection.
-        /// @param doc The document object to insert.
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents inserted (1 on success).
-        int64_t create_one(T &doc, std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        int64_t create_one(T &doc)
         {
             try
             {
                 auto bson_doc = to_bson_doc(doc.to_fields());
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::insert_one> result;
-                if (session)
-                {
-                    result = _collection_handle.insert_one(session->get(), bson_doc.view());
-                }
-                else
-                {
-                    result = _collection_handle.insert_one(bson_doc.view());
-                }
-
-                if (result)
-                {
-                    doc._id = result->inserted_id().get_oid().value;
-                    return 1;
-                }
-                return 0;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.insert_one(*sess, bson_doc.view()) : coll.insert_one(bson_doc.view());
+                    if (result)
+                    {
+                        doc._id = result->inserted_id().get_oid().value;
+                        return 1;
+                    }
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -88,14 +80,9 @@ namespace QDB
         }
 
         /// @brief Creates multiple documents in the collection.
-        /// @param docs A vector of document objects to insert.
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents inserted.
-        int64_t create_many(std::vector<T> &docs,
-                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        int64_t create_many(std::vector<T> &docs)
         {
-            if (docs.empty())
-                return 0;
+            if (docs.empty()) return 0;
 
             try
             {
@@ -106,29 +93,22 @@ namespace QDB
                     bson_docs.push_back(to_bson_doc(doc.to_fields()));
                 }
 
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::insert_many> result;
-                if (session)
-                {
-                    result = _collection_handle.insert_many(session->get(), bson_docs);
-                }
-                else
-                {
-                    result = _collection_handle.insert_many(bson_docs);
-                }
-
-                if (result)
-                {
-                    const auto &inserted_ids = result->inserted_ids();
-                    for (size_t i = 0; i < docs.size(); ++i)
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.insert_many(*sess, bson_docs) : coll.insert_many(bson_docs);
+                    if (result)
                     {
-                        if (auto it = inserted_ids.find(static_cast<int32_t>(i)); it != inserted_ids.end())
+                        const auto &inserted_ids = result->inserted_ids();
+                        for (size_t i = 0; i < docs.size(); ++i)
                         {
-                            docs[i]._id = it->second.get_oid().value;
+                            if (auto it = inserted_ids.find(static_cast<int32_t>(i)); it != inserted_ids.end())
+                            {
+                                docs[i]._id = it->second.get_oid().value;
+                            }
                         }
+                        return result->result().inserted_count();
                     }
-                    return result->result().inserted_count();
-                }
-                return 0;
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -137,31 +117,20 @@ namespace QDB
         }
 
         /// @brief Finds a single document matching the query.
-        /// @param query The query filter.
-        /// @param options The find options (e.g., sort, projection).
-        /// @param session An optional session to use for the operation.
-        /// @return An std::optional containing the found document, or std::nullopt.
-        std::optional<T> find_one(const Query &query, const FindOptions &options = FindOptions{},
-                                  std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        std::optional<T> find_one(const Query &query, const FindOptions &options = FindOptions{})
         {
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
-                bsoncxx::v_noabi::stdx::optional<bsoncxx::document::value> result;
-                if (session)
-                {
-                    result = _collection_handle.find_one(session->get(), filter.view(), options.to_mongocxx());
-                }
-                else
-                {
-                    result = _collection_handle.find_one(filter.view(), options.to_mongocxx());
-                }
-
-                if (result)
-                {
-                    return from_bson_doc(result->view());
-                }
-                return std::nullopt;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::optional<T> {
+                    auto result = sess ? coll.find_one(*sess, filter.view(), options.to_mongocxx())
+                                       : coll.find_one(filter.view(), options.to_mongocxx());
+                    if (result)
+                    {
+                        return from_bson_doc(result->view());
+                    }
+                    return std::nullopt;
+                });
             }
             catch (const std::exception &e)
             {
@@ -170,25 +139,20 @@ namespace QDB
         }
 
         /// @brief Finds all documents matching the query.
-        /// @param query The query filter.
-        /// @param options The find options (e.g., sort, limit, skip).
-        /// @param session An optional session to use for the operation.
-        /// @return A std::vector of documents.
-        std::vector<T> find_many(const Query &query, const FindOptions &options = FindOptions{},
-                                 std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        std::vector<T> find_many(const Query &query, const FindOptions &options = FindOptions{})
         {
             std::vector<T> results;
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
-                mongocxx::cursor cursor = session
-                                              ? _collection_handle.find(session->get(), filter.view(), options.to_mongocxx())
-                                              : _collection_handle.find(filter.view(), options.to_mongocxx());
-
-                for (const auto &view : cursor)
-                {
-                    results.push_back(from_bson_doc(view));
-                }
+                execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) {
+                    mongocxx::cursor cursor = sess ? coll.find(*sess, filter.view(), options.to_mongocxx())
+                                                   : coll.find(filter.view(), options.to_mongocxx());
+                    for (const auto &view : cursor)
+                    {
+                        results.push_back(from_bson_doc(view));
+                    }
+                });
             }
             catch (const std::exception &e)
             {
@@ -197,15 +161,8 @@ namespace QDB
             return results;
         }
 
-        /// @brief Updates a single document that matches the filter.
-        /// @param filter_query A Query object defining which document to update.
-        /// @param update_doc An Update object defining the update operations.
-        /// @param options Options for the operation (e.g., upsert).
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents modified.
-        int64_t update_one(const Query &filter_query, const Update &update_doc,
-                           const UpdateOptions &options = UpdateOptions{},
-                           std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Updates a single document matching the filter.
+        int64_t update_one(const Query &filter_query, const Update &update_doc, const UpdateOptions &options = UpdateOptions{})
         {
             try
             {
@@ -213,21 +170,15 @@ namespace QDB
                 auto update = to_bson_doc(update_doc.get_fields());
                 auto mongocxx_opts = options.to_mongocxx();
 
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::update> result;
-                if (session)
-                {
-                    result = _collection_handle.update_one(session->get(), filter.view(), update.view(), mongocxx_opts);
-                }
-                else
-                {
-                    result = _collection_handle.update_one(filter.view(), update.view(), mongocxx_opts);
-                }
-
-                if (result)
-                {
-                    return result->modified_count();
-                }
-                return 0;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.update_one(*sess, filter.view(), update.view(), mongocxx_opts)
+                                       : coll.update_one(filter.view(), update.view(), mongocxx_opts);
+                    if (result)
+                    {
+                        return result->modified_count();
+                    }
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -235,15 +186,8 @@ namespace QDB
             }
         }
 
-        /// @brief Updates all documents that match the filter.
-        /// @param filter_query A Query object defining which documents to update.
-        /// @param update_doc An Update object defining the update operations.
-        /// @param options Options for the operation (e.g., upsert).
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents modified.
-        int64_t update_many(const Query &filter_query, const Update &update_doc,
-                            const UpdateOptions &options = UpdateOptions{},
-                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Updates all documents matching the filter.
+        int64_t update_many(const Query &filter_query, const Update &update_doc, const UpdateOptions &options = UpdateOptions{})
         {
             try
             {
@@ -251,21 +195,15 @@ namespace QDB
                 auto update = to_bson_doc(update_doc.get_fields());
                 auto mongocxx_opts = options.to_mongocxx();
 
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::update> result;
-                if (session)
-                {
-                    result = _collection_handle.update_many(session->get(), filter.view(), update.view(), mongocxx_opts);
-                }
-                else
-                {
-                    result = _collection_handle.update_many(filter.view(), update.view(), mongocxx_opts);
-                }
-
-                if (result)
-                {
-                    return result->modified_count();
-                }
-                return 0;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.update_many(*sess, filter.view(), update.view(), mongocxx_opts)
+                                       : coll.update_many(filter.view(), update.view(), mongocxx_opts);
+                    if (result)
+                    {
+                        return result->modified_count();
+                    }
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -273,31 +211,20 @@ namespace QDB
             }
         }
 
-        /// @brief Deletes a single document that matches the filter.
-        /// @param query The query filter.
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents deleted.
-        int64_t delete_one(const Query &query,
-                           std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Deletes a single document matching the filter.
+        int64_t delete_one(const Query &query)
         {
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::delete_result> result;
-                if (session)
-                {
-                    result = _collection_handle.delete_one(session->get(), filter.view());
-                }
-                else
-                {
-                    result = _collection_handle.delete_one(filter.view());
-                }
-
-                if (result)
-                {
-                    return result->deleted_count();
-                }
-                return 0;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.delete_one(*sess, filter.view()) : coll.delete_one(filter.view());
+                    if (result)
+                    {
+                        return result->deleted_count();
+                    }
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -305,30 +232,20 @@ namespace QDB
             }
         }
 
-        /// @brief Deletes all documents that match the filter.
-        /// @param query The query filter.
-        /// @param session An optional session to use for the operation.
-        /// @return The number of documents deleted.
-        int64_t delete_many(const Query &query,
-                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Deletes all documents matching the filter.
+        int64_t delete_many(const Query &query)
         {
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
-                bsoncxx::v_noabi::stdx::optional<mongocxx::result::delete_result> result;
-                if (session)
-                {
-                    result = _collection_handle.delete_many(session->get(), filter.view());
-                }
-                else
-                {
-                    result = _collection_handle.delete_many(filter.view());
-                }
-                if (result)
-                {
-                    return result->deleted_count();
-                }
-                return 0;
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    auto result = sess ? coll.delete_many(*sess, filter.view()) : coll.delete_many(filter.view());
+                    if (result)
+                    {
+                        return result->deleted_count();
+                    }
+                    return 0;
+                });
             }
             catch (const std::exception &e)
             {
@@ -336,24 +253,18 @@ namespace QDB
             }
         }
 
-        /// @brief Counts the number of documents matching the filter.
-        /// @param query The query filter.
-        /// @param session An optional session to use for the operation.
-        /// @return The number of matching documents.
-        int64_t count_documents(const Query &query = Query{},
-                                std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Counts documents matching the query filter.
+        int64_t count_documents(const Query &query = Query{})
         {
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
-                if (session)
-                {
-                    return _collection_handle.count_documents(session->get(), filter.view());
-                }
-                else
-                {
-                    return _collection_handle.count_documents(filter.view());
-                }
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> int64_t {
+                    if (sess)
+                        return coll.count_documents(*sess, filter.view());
+                    else
+                        return coll.count_documents(filter.view());
+                });
             }
             catch (const std::exception &e)
             {
@@ -362,41 +273,37 @@ namespace QDB
         }
 
         /// @brief Executes an aggregation pipeline.
-        /// @tparam ResultType The Document subclass to deserialize results into. Defaults to T.
-        /// @param aggregation The Aggregation object defining the pipeline.
-        /// @param session An optional session to use for the operation.
-        /// @return A std::vector of ResultType documents.
         template <typename ResultType = T>
-        std::vector<ResultType>
-        aggregate(const Aggregation &aggregation,
-                  std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        std::vector<ResultType> aggregate(const Aggregation &aggregation)
         {
-            static_assert(std::is_base_of_v<Document, ResultType>, "ResultType must be a subclass of QDB::Document");
+            static_assert(std::is_base_of_v<Document, ResultType>, "ResultType must be a subclass of QDB::Document or QDB::Model<ResultType>");
 
             std::vector<ResultType> results;
             try
             {
-                mongocxx::cursor cursor = session ? _collection_handle.aggregate(session->get(), aggregation.to_mongocxx())
-                                                  : _collection_handle.aggregate(aggregation.to_mongocxx());
-                for (const auto &view : cursor)
-                {
-                    ResultType doc;
-                    std::unordered_map<std::string, FieldValue> fields;
-                    for (const auto &element : view)
+                execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) {
+                    mongocxx::cursor cursor = sess ? coll.aggregate(*sess, aggregation.to_mongocxx())
+                                                   : coll.aggregate(aggregation.to_mongocxx());
+                    for (const auto &view : cursor)
                     {
-                        std::string key = static_cast<std::string>(element.key());
-                        if (key == "_id" && element.type() == bsoncxx::type::k_oid)
+                        ResultType doc;
+                        std::unordered_map<std::string, FieldValue> fields;
+                        for (const auto &element : view)
                         {
-                            doc._id = element.get_oid().value;
+                            std::string key = static_cast<std::string>(element.key());
+                            if (key == "_id" && element.type() == bsoncxx::type::k_oid)
+                            {
+                                doc._id = element.get_oid().value;
+                            }
+                            else
+                            {
+                                fields[key] = fromBsonElement(element);
+                            }
                         }
-                        else
-                        {
-                            fields[key] = fromBsonElement(element);
-                        }
+                        doc.from_fields(fields);
+                        results.push_back(doc);
                     }
-                    doc.from_fields(fields);
-                    results.push_back(doc);
-                }
+                });
             }
             catch (const std::exception &e)
             {
@@ -405,17 +312,9 @@ namespace QDB
             return results;
         }
 
-        /// @brief Finds a single document and updates it in one atomic operation.
-        /// @param query The selection criteria for the update.
-        /// @param update The modifications to apply.
-        /// @param options Options for the operation (e.g., sort, projection, upsert, return_document).
-        /// @param session An optional session for transactional context.
-        /// @return An std::optional containing the document (either before or after modification), or std::nullopt if no
-        /// document was found.
-        std::optional<T>
-        find_one_and_update(const Query &query, const Update &update,
-                            const FindAndModifyOptions &options = FindAndModifyOptions{},
-                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Finds a single document and updates it atomically.
+        std::optional<T> find_one_and_update(const Query &query, const Update &update,
+                                             const FindAndModifyOptions &options = FindAndModifyOptions{})
         {
             try
             {
@@ -423,18 +322,9 @@ namespace QDB
                 auto update_doc = to_bson_doc(update.get_fields());
 
                 mongocxx::options::find_one_and_update mongocxx_opts{};
-                if (!options._sort_builder.view().empty())
-                {
-                    mongocxx_opts.sort(options._sort_builder.view());
-                }
-                if (!options._projection_builder.view().empty())
-                {
-                    mongocxx_opts.projection(options._projection_builder.view());
-                }
-                if (options._upsert.has_value())
-                {
-                    mongocxx_opts.upsert(options._upsert.value());
-                }
+                if (!options._sort_builder.view().empty()) mongocxx_opts.sort(options._sort_builder.view());
+                if (!options._projection_builder.view().empty()) mongocxx_opts.projection(options._projection_builder.view());
+                if (options._upsert.has_value()) mongocxx_opts.upsert(options._upsert.value());
                 if (options._return_document.has_value())
                 {
                     auto rd = (options._return_document.value() == ReturnDocument::kAfter)
@@ -443,22 +333,13 @@ namespace QDB
                     mongocxx_opts.return_document(rd);
                 }
 
-                bsoncxx::v_noabi::stdx::optional<bsoncxx::document::value> result;
-                if (session)
-                {
-                    result = _collection_handle.find_one_and_update(session->get(), filter.view(), update_doc.view(),
-                                                                    mongocxx_opts);
-                }
-                else
-                {
-                    result = _collection_handle.find_one_and_update(filter.view(), update_doc.view(), mongocxx_opts);
-                }
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::optional<T> {
+                    auto result = sess ? coll.find_one_and_update(*sess, filter.view(), update_doc.view(), mongocxx_opts)
+                                       : coll.find_one_and_update(filter.view(), update_doc.view(), mongocxx_opts);
 
-                if (result)
-                {
-                    return from_bson_doc(result->view());
-                }
-                return std::nullopt;
+                    if (result) return from_bson_doc(result->view());
+                    return std::nullopt;
+                });
             }
             catch (const std::exception &e)
             {
@@ -466,17 +347,9 @@ namespace QDB
             }
         }
 
-        /// @brief Finds a single document and replaces it in one atomic operation.
-        /// @param query The selection criteria for the replacement.
-        /// @param replacement The new document to replace the found one.
-        /// @param options Options for the operation (e.g., sort, projection, upsert, return_document).
-        /// @param session An optional session for transactional context.
-        /// @return An std::optional containing the document (either before or after replacement), or std::nullopt if no
-        /// document was found.
-        std::optional<T>
-        find_one_and_replace(const Query &query, const T &replacement,
-                             const FindAndModifyOptions &options = FindAndModifyOptions{},
-                             std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Finds a single document and replaces it atomically.
+        std::optional<T> find_one_and_replace(const Query &query, const T &replacement,
+                                              const FindAndModifyOptions &options = FindAndModifyOptions{})
         {
             try
             {
@@ -484,18 +357,9 @@ namespace QDB
                 auto replacement_doc = to_bson_doc(replacement.to_fields());
 
                 mongocxx::options::find_one_and_replace mongocxx_opts{};
-                if (!options._sort_builder.view().empty())
-                {
-                    mongocxx_opts.sort(options._sort_builder.view());
-                }
-                if (!options._projection_builder.view().empty())
-                {
-                    mongocxx_opts.projection(options._projection_builder.view());
-                }
-                if (options._upsert.has_value())
-                {
-                    mongocxx_opts.upsert(options._upsert.value());
-                }
+                if (!options._sort_builder.view().empty()) mongocxx_opts.sort(options._sort_builder.view());
+                if (!options._projection_builder.view().empty()) mongocxx_opts.projection(options._projection_builder.view());
+                if (options._upsert.has_value()) mongocxx_opts.upsert(options._upsert.value());
                 if (options._return_document.has_value())
                 {
                     auto rd = (options._return_document.value() == ReturnDocument::kAfter)
@@ -504,22 +368,13 @@ namespace QDB
                     mongocxx_opts.return_document(rd);
                 }
 
-                bsoncxx::v_noabi::stdx::optional<bsoncxx::document::value> result;
-                if (session)
-                {
-                    result = _collection_handle.find_one_and_replace(session->get(), filter.view(), replacement_doc.view(),
-                                                                     mongocxx_opts);
-                }
-                else
-                {
-                    result = _collection_handle.find_one_and_replace(filter.view(), replacement_doc.view(), mongocxx_opts);
-                }
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::optional<T> {
+                    auto result = sess ? coll.find_one_and_replace(*sess, filter.view(), replacement_doc.view(), mongocxx_opts)
+                                       : coll.find_one_and_replace(filter.view(), replacement_doc.view(), mongocxx_opts);
 
-                if (result)
-                {
-                    return from_bson_doc(result->view());
-                }
-                return std::nullopt;
+                    if (result) return from_bson_doc(result->view());
+                    return std::nullopt;
+                });
             }
             catch (const std::exception &e)
             {
@@ -527,44 +382,24 @@ namespace QDB
             }
         }
 
-        /// @brief Finds a single document and deletes it in one atomic operation.
-        /// @param query The selection criteria for the deletion.
-        /// @param options Options for the operation (e.g., sort, projection).
-        /// @param session An optional session for transactional context.
-        /// @return An std::optional containing the deleted document, or std::nullopt if no document was found.
-        std::optional<T>
-        find_one_and_delete(const Query &query, const FindAndModifyOptions &options = FindAndModifyOptions{},
-                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        /// @brief Finds a single document and deletes it atomically.
+        std::optional<T> find_one_and_delete(const Query &query, const FindAndModifyOptions &options = FindAndModifyOptions{})
         {
             try
             {
                 auto filter = to_bson_doc(query.get_fields());
 
                 mongocxx::options::find_one_and_delete mongocxx_opts{};
-                if (!options._sort_builder.view().empty())
-                {
-                    mongocxx_opts.sort(options._sort_builder.view());
-                }
-                if (!options._projection_builder.view().empty())
-                {
-                    mongocxx_opts.projection(options._projection_builder.view());
-                }
+                if (!options._sort_builder.view().empty()) mongocxx_opts.sort(options._sort_builder.view());
+                if (!options._projection_builder.view().empty()) mongocxx_opts.projection(options._projection_builder.view());
 
-                bsoncxx::v_noabi::stdx::optional<bsoncxx::document::value> result;
-                if (session)
-                {
-                    result = _collection_handle.find_one_and_delete(session->get(), filter.view(), mongocxx_opts);
-                }
-                else
-                {
-                    result = _collection_handle.find_one_and_delete(filter.view(), mongocxx_opts);
-                }
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::optional<T> {
+                    auto result = sess ? coll.find_one_and_delete(*sess, filter.view(), mongocxx_opts)
+                                       : coll.find_one_and_delete(filter.view(), mongocxx_opts);
 
-                if (result)
-                {
-                    return from_bson_doc(result->view());
-                }
-                return std::nullopt;
+                    if (result) return from_bson_doc(result->view());
+                    return std::nullopt;
+                });
             }
             catch (const std::exception &e)
             {
@@ -574,11 +409,6 @@ namespace QDB
 
         // --- Index Management ---
 
-        /// @brief Creates a single-field index.
-        /// @param field The name of the field to index.
-        /// @param ascending True for ascending, false for descending.
-        /// @param unique True to enforce unique constraint.
-        /// @return The name of the created index.
         std::string create_index(const std::string &field, bool ascending = true, bool unique = false)
         {
             try
@@ -587,17 +417,15 @@ namespace QDB
                 keys.append(bsoncxx::builder::basic::kvp(field, ascending ? 1 : -1));
 
                 mongocxx::options::index index_opts{};
-                if (unique)
-                {
-                    index_opts.unique(true);
-                }
+                if (unique) index_opts.unique(true);
 
-                auto result = _collection_handle.indexes().create_one(keys.view(), index_opts);
-                if (result)
-                {
-                    return *result;
-                }
-                return field + (ascending ? "_1" : "_-1");
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::string {
+                    auto result = sess ? coll.indexes().create_one(*sess, keys.view(), index_opts)
+                                       : coll.indexes().create_one(keys.view(), index_opts);
+
+                    if (result) return *result;
+                    return field + (ascending ? "_1" : "_-1");
+                });
             }
             catch (const std::exception &e)
             {
@@ -605,15 +433,9 @@ namespace QDB
             }
         }
 
-        /// @brief Creates a compound index on multiple fields.
-        /// @param fields A vector of pairs, where each pair contains the field name and a boolean for ascending order.
-        /// @return The name of the created index.
         std::string create_compound_index(const std::vector<std::pair<std::string, bool>> &fields)
         {
-            if (fields.empty())
-            {
-                throw QDB::Exception("Cannot create a compound index with no fields.");
-            }
+            if (fields.empty()) throw QDB::Exception("Cannot create a compound index with no fields.");
             try
             {
                 bsoncxx::builder::basic::document keys;
@@ -621,21 +443,20 @@ namespace QDB
                 {
                     keys.append(bsoncxx::builder::basic::kvp(field_pair.first, field_pair.second ? 1 : -1));
                 }
-                auto result = _collection_handle.indexes().create_one(keys.view());
-                if (result)
-                {
-                    return *result;
-                }
-                std::string generated_name;
-                for (const auto &field_pair : fields)
-                {
-                    generated_name += field_pair.first + (field_pair.second ? "_1_" : "_-1_");
-                }
-                if (!generated_name.empty())
-                {
-                    generated_name.pop_back();
-                }
-                return generated_name;
+
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::string {
+                    auto result = sess ? coll.indexes().create_one(*sess, keys.view())
+                                       : coll.indexes().create_one(keys.view());
+
+                    if (result) return *result;
+                    std::string generated_name;
+                    for (const auto &field_pair : fields)
+                    {
+                        generated_name += field_pair.first + (field_pair.second ? "_1_" : "_-1_");
+                    }
+                    if (!generated_name.empty()) generated_name.pop_back();
+                    return generated_name;
+                });
             }
             catch (const std::exception &e)
             {
@@ -643,15 +464,9 @@ namespace QDB
             }
         }
 
-        /// @brief Creates a text index on specified fields.
-        /// @param fields A vector of field names to include in the text index.
-        /// @return The name of the created index.
         std::string create_text_index(const std::vector<std::string> &fields)
         {
-            if (fields.empty())
-            {
-                throw QDB::Exception("Cannot create a text index with no fields.");
-            }
+            if (fields.empty()) throw QDB::Exception("Cannot create a text index with no fields.");
             try
             {
                 bsoncxx::builder::basic::document keys;
@@ -659,12 +474,14 @@ namespace QDB
                 {
                     keys.append(bsoncxx::builder::basic::kvp(field, "text"));
                 }
-                auto result = _collection_handle.indexes().create_one(keys.view());
-                if (result)
-                {
-                    return *result;
-                }
-                return "text_index";
+
+                return execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) -> std::string {
+                    auto result = sess ? coll.indexes().create_one(*sess, keys.view())
+                                       : coll.indexes().create_one(keys.view());
+
+                    if (result) return *result;
+                    return "text_index";
+                });
             }
             catch (const std::exception &e)
             {
@@ -672,13 +489,16 @@ namespace QDB
             }
         }
 
-        /// @brief Drops a specific index by name.
-        /// @param index_name The name of the index to drop.
         void drop_index(const std::string &index_name)
         {
             try
             {
-                _collection_handle.indexes().drop_one(index_name);
+                execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) {
+                    if (sess)
+                        coll.indexes().drop_one(*sess, index_name);
+                    else
+                        coll.indexes().drop_one(index_name);
+                });
             }
             catch (const std::exception &e)
             {
@@ -686,21 +506,21 @@ namespace QDB
             }
         }
 
-        /// @brief Lists the names of all indexes on the collection.
-        /// @return A vector of strings, where each string is an index name.
         std::vector<std::string> list_indexes()
         {
             std::vector<std::string> index_names;
             try
             {
-                auto cursor = _collection_handle.indexes().list();
-                for (const auto &doc : cursor)
-                {
-                    if (auto ele = doc["name"]; ele && ele.type() == bsoncxx::type::k_string)
+                execute_op([&](mongocxx::collection &coll, mongocxx::client_session *sess) {
+                    auto cursor = sess ? coll.indexes().list(*sess) : coll.indexes().list();
+                    for (const auto &doc : cursor)
                     {
-                        index_names.emplace_back(ele.get_string().value);
+                        if (auto ele = doc["name"]; ele && ele.type() == bsoncxx::type::k_string)
+                        {
+                            index_names.emplace_back(ele.get_string().value);
+                        }
                     }
-                }
+                });
                 return index_names;
             }
             catch (const std::exception &e)
@@ -710,9 +530,34 @@ namespace QDB
         }
 
     private:
-        /// @brief Converts a map of FieldValues to a BSON document.
-        /// @param fields The map of fields to convert.
-        /// @return The BSON document value.
+        template <typename Func>
+        decltype(auto) execute_op(Func &&func)
+        {
+            if (_session)
+            {
+                if (!_session->is_valid())
+                {
+                    throw QDB::Exception("Collection session is invalid or has been moved/destroyed.");
+                }
+                auto coll = _session->get_client()[_db_name][_collection_name];
+                return func(coll, &_session->get_driver_session());
+            }
+            else if (_pool)
+            {
+                auto client_entry = _pool->acquire();
+                auto coll = (*client_entry)[_db_name][_collection_name];
+                return func(coll, static_cast<mongocxx::client_session *>(nullptr));
+            }
+            else if (_legacy_collection)
+            {
+                return func(*_legacy_collection, static_cast<mongocxx::client_session *>(nullptr));
+            }
+            else
+            {
+                throw QDB::Exception("Invalid collection configuration: missing pool or session.");
+            }
+        }
+
         bsoncxx::document::value to_bson_doc(const std::unordered_map<std::string, FieldValue> &fields) const
         {
             bsoncxx::builder::basic::document builder;
@@ -723,9 +568,6 @@ namespace QDB
             return builder.extract();
         }
 
-        /// @brief Converts a BSON document view to a document of type T.
-        /// @param view The BSON document view to convert.
-        /// @return The deserialized document object.
         T from_bson_doc(const bsoncxx::document::view &view) const
         {
             T doc;
@@ -746,10 +588,17 @@ namespace QDB
         }
 
     private:
-        /// @brief This unique_ptr owns the client connection, keeping it alive.
-        std::unique_ptr<mongocxx::pool::entry> _client_entry;
-
-        /// @brief The collection handle itself. It is dependent on the client from _client_entry.
-        mongocxx::collection _collection_handle;
+        mongocxx::pool *_pool = nullptr;
+        std::string _db_name;
+        std::string _collection_name;
+        Session *_session = nullptr;
+        std::optional<mongocxx::collection> _legacy_collection;
     };
+
+    template <typename T>
+    inline Collection<T> Session::get_collection(const std::string &db_name, const std::string &collection_name)
+    {
+        return Collection<T>(nullptr, db_name, collection_name, this);
+    }
+
 } // namespace QDB

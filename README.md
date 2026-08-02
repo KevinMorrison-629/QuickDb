@@ -1,17 +1,17 @@
 # QuickDb
 
-A modern C++17 library for easily interacting with MongoDB, built on top of the official MongoDB C++ driver. It provides a simple, type-safe, and document-oriented interface for C++ applications.
+A modern, high-performance C++17 library for interacting with MongoDB, built on top of the official MongoDB C++ driver. It provides a simple, type-safe, document-oriented interface for C++ applications with mandatory transactional session safety.
 
 ---
 
 # Features
 
--   **Type-Safe & Modern**: Utilizes C++17 features for a clean and safe API.
--   **Automatic Serialization**: Seamlessly convert your C++ objects to and from BSON.
+-   **Type-Safe & Modern**: Utilizes C++17 features (`std::variant`, `std::visit`) for a clean, zero-overhead API.
+-   **Session-First Transactional Architecture**: All CRUD operations require an active `Session`, guaranteeing atomic **all-pass or all-fail** execution across operations.
+-   **Enforced Model Serialization**: Strictly enforces strong typing via `QDB::Model<T>` (CRTP schema reflection) or `QDB::Document`.
 -   **Fluent Builders**: Intuitive, chainable builders for creating complex queries, updates, and aggregation pipelines.
--   **Connection Pooling**: Efficiently manages database connections for high-performance applications.
--   **Transaction Support**: Execute a series of operations atomically with simple commit/rollback handling.
--   **GridFS Integration**: Easily store and retrieve large files, such as images or videos, directly in the database.
+-   **Connection Pooling**: Efficiently manages connection pools without thread starvation.
+-   **GridFS Integration**: Easily store and retrieve large binary files directly in the database.
 -   **Index Management**: Programmatically create, delete, and list collection indexes.
 
 ---
@@ -25,109 +25,65 @@ A modern C++17 library for easily interacting with MongoDB, built on top of the 
 
 ### Build Instructions
 
-This project includes `vcpkg` as a submodule to automatically manage dependencies. The `mongo-cxx-driver` will be downloaded and built as part of the CMake configuration process.
+This project includes `vcpkg` as a submodule to automatically manage dependencies.
 
-1.  **Clone the Repository:**
+1. **Clone the Repository:**
     ```bash
     git clone --recurse-submodules https://github.com/KevinMorrison-629/QuickDb
     cd quickdb
     ```
 
-2.  **Configure and build with CMake:**
+2. **Configure and build with CMake:**
     ```bash
     cmake -B build -S .
-
-    # Build the project
     cmake --build build
     ```
 
-### Integration
-
-To use `QuickDB` in your own CMake project, add it as a submodule. Your project will automatically use the `vcpkg` instance provided by QuickDB to resolve dependencies.
-
-1.  **Add QuickDB as a submodule to your project:**
-    ```bash
-    git submodule add https://github.com/KevinMorrison-629/QuickDb external/quickdb
-    git submodule update --init --recursive
-    ```
-
-2.  **Update your CMakeLists.txt:**
-    ```bash
-    # CMakeLists.txt of your project
-    cmake_minimum_required(VERSION 3.20)
-    project(YourApp)
-
-    # Set the toolchain file before the project() command.
-    # This ensures vcpkg is configured for your entire project.
-    if(NOT CMAKE_TOOLCHAIN_FILE)
-    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/external/quickdb/external/vcpkg/scripts/buildsystems/vcpkg.cmake" CACHE STRING "Vcpkg toolchain file")
-    endif()
-
-    add_executable(YourApp main.cpp)
-
-    # Add the QuickDb library
-    add_subdirectory(external/quickdb)
-
-    # Link against the quickdb library
-    target_link_libraries(YourApp PRIVATE quickdb)
-    ```
-
+---
 
 ## Example Usage
 
-1.  **Define Your Data Model**
-Create a class that inherits from `QDB::Document` and implements the `to_fields` and `from_fields` methods for serialization.
+1. **Define Your Data Model**
+Inherit from `QDB::Model<T>` (CRTP pattern) or `QDB::Document` to define a type-safe schema:
 
 ```cpp
-    #include "quickdb/quickdb.h"
-    #include <iostream>
-    #include <vector>
+#include "quickdb/quickdb.h"
+#include <iostream>
+#include <vector>
 
-    class User : public QDB::Document {
-    public:
-        std::string name;
-        std::string email;
-        int32_t age;
-        std::vector<std::string> tags;
+class User : public QDB::Model<User> {
+public:
+    std::string name;
+    std::string email;
+    int32_t age;
+    std::vector<std::string> tags;
 
-        // Default constructor
-        User() = default;
+    User() = default;
+    User(std::string n, int32_t a, std::string e, std::vector<std::string> t)
+        : name(std::move(n)), age(a), email(std::move(e)), tags(std::move(t)) {}
 
-        // Convenience constructor
-        User(std::string n, int32_t a, std::string e, std::vector<std::string> t)
-            : name(std::move(n)), age(a), email(std::move(e)), tags(std::move(t)) {}
-
-        // Serialization: Convert class members to a map of FieldValues
-        std::unordered_map<std::string, QDB::FieldValue> to_fields() const override {
-            return {
-                {"name", name},
-                {"email", email},
-                {"age", age},
-                {"tags", tags}
-            };
-        }
-
-        // Deserialization: Populate class members from a map of FieldValues
-        void from_fields(const std::unordered_map<std::string, QDB::FieldValue>& fields) override {
-            QDB::get_field(fields, "name", name);
-            QDB::get_field(fields, "email", email);
-            QDB::get_field(fields, "age", age);
-            QDB::get_field(fields, "tags", tags);
-        }
-    };
-
+    // Static schema method for automatic reflection-based serialization
+    template <typename Self, typename Visitor>
+    static void schema(Self &self, Visitor &v) {
+        v("name", self.name);
+        v("email", self.email);
+        v("age", self.age);
+        v("tags", self.tags);
+    }
+};
 ```
 
-2. **Connect and Perform Operations**
-Use the `QDB::Database` and `Collection` classes to interact with MongoDB.
-```cpp
-    int main() {
-        try {
-            // Connect to the database
-            QDB::Database db("mongodb://localhost:27017");
+2. **Connect and Perform Operations within a Transactional Session**
+All CRUD operations are performed through a `QDB::Session` object to ensure all-pass or all-fail transactional safety.
 
-            // Get a handle to a type-safe collection
-            auto user_collection = db.get_collection<User>("my_app", "users");
+```cpp
+int main() {
+    try {
+        QDB::Database db("mongodb://localhost:27017");
+
+        // Execute operations within an atomic Session (All-Pass or All-Fail)
+        db.with_session([](QDB::Session &session) {
+            auto user_collection = session.get_collection<User>("my_app", "users");
 
             // --- Create ---
             User new_user("Alice", 30, "alice@example.com", {"developer", "c++"});
@@ -153,12 +109,12 @@ Use the `QDB::Database` and `Collection` classes to interact with MongoDB.
             // --- Delete ---
             int64_t deleted_count = user_collection.delete_one(query);
             std::cout << "Deleted " << deleted_count << " user(s)." << std::endl;
+        });
 
-        } catch (const QDB::Exception& e) {
-            std::cerr << "Database error: " << e.what() << std::endl;
-            return 1;
-        }
-        return 0;
+    } catch (const QDB::Exception& e) {
+        std::cerr << "Database error: " << e.what() << std::endl;
+        return 1;
     }
-
+    return 0;
+}
 ```

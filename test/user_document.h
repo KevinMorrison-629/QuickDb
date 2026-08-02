@@ -55,3 +55,34 @@ public:
                tags == other.tags;
     }
 };
+
+// A mock model using CRTP Model schema reflection for testing member pointers
+class UserModel : public QDB::Model<UserModel>
+{
+public:
+    std::string name;
+    int32_t age = 0;
+    std::string email;
+    std::vector<std::string> tags;
+
+    UserModel() = default;
+    UserModel(std::string n, int32_t a, std::string e, std::vector<std::string> t)
+        : name(std::move(n)), age(a), email(std::move(e)), tags(std::move(t))
+    {
+    }
+
+    template <typename Self, typename Visitor>
+    static void schema(Self &self, Visitor &v)
+    {
+        v("name", self.name);
+        v("age", self.age);
+        v("email", self.email);
+        v("tags", self.tags);
+    }
+
+    bool operator==(const UserModel &other) const
+    {
+        return get_id_str() == other.get_id_str() && name == other.name && age == other.age && email == other.email &&
+               tags == other.tags;
+    }
+};
