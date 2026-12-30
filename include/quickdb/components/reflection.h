@@ -23,7 +23,7 @@ namespace QDB
             std::unordered_map<std::string, FieldValue> fields;
 
             // Visitor lambda: Takes a name and a value, converts value to FieldValue, and stores it.
-            auto serializer = [&](const std::string &name, const auto &value) { fields[name] = FieldValue(value); };
+            auto serializer = [&](const std::string &name, const auto &value, const auto &...) { fields[name] = FieldValue(value); };
 
             // Call the static schema method of the Derived class
             // We cast *this to const Derived& because we are serializing (reading) the data.
@@ -40,7 +40,7 @@ namespace QDB
         {
             // Visitor lambda: Takes a name and a reference to a class member.
             // Finds the name in the map and populates the member.
-            auto deserializer = [&](const std::string &name, auto &member)
+            auto deserializer = [&](const std::string &name, auto &member, const auto &...)
             {
                 auto it = fields.find(name);
                 if (it != fields.end())

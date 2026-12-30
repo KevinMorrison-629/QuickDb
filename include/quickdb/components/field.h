@@ -2,13 +2,15 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
-#include <map>
-#include <utility>
 
 // Include MongoDB C++ driver headers for BSON building.
 #include <bsoncxx/builder/basic/array.hpp>
@@ -110,6 +112,11 @@ namespace QDB
     {
         static constexpr FieldType value = FieldType::FT_DOUBLE;
     };
+    /// @brief Specialization of type_to_fieldtype for float.
+    template <> struct type_to_fieldtype<float>
+    {
+        static constexpr FieldType value = FieldType::FT_DOUBLE;
+    };
     /// @brief Specialization of type_to_fieldtype for bsoncxx::oid.
     template <> struct type_to_fieldtype<bsoncxx::oid>
     {
@@ -155,10 +162,20 @@ namespace QDB
     {
         static constexpr FieldType value = FieldType::FT_OBJECT;
     };
-    /// @brief Specialization of type_to_fieldtype for std::map<std::string, T>.
-    template <typename T> struct type_to_fieldtype<std::map<std::string, T>>
+    /// @brief Specialization of type_to_fieldtype for std::map<K, V>.
+    template <typename K, typename V, typename C, typename A> struct type_to_fieldtype<std::map<K, V, C, A>>
     {
         static constexpr FieldType value = FieldType::FT_OBJECT;
+    };
+    /// @brief Specialization of type_to_fieldtype for std::set<T>.
+    template <typename T, typename C, typename A> struct type_to_fieldtype<std::set<T, C, A>>
+    {
+        static constexpr FieldType value = FieldType::FT_ARRAY;
+    };
+    /// @brief Specialization of type_to_fieldtype for std::optional<T>.
+    template <typename T> struct type_to_fieldtype<std::optional<T>>
+    {
+        static constexpr FieldType value = FieldType::FT_NULL;
     };
     /// @brief Specialization of type_to_fieldtype for std::pair<T1, T2>.
     template <typename T1, typename T2> struct type_to_fieldtype<std::pair<T1, T2>>
@@ -213,6 +230,22 @@ namespace QDB
     {
     };
 
+    /// @brief Type trait to check if a type is a std::set.
+    template <typename> struct is_std_set : std::false_type
+    {
+    };
+    template <typename T, typename C, typename A> struct is_std_set<std::set<T, C, A>> : std::true_type
+    {
+    };
+
+    /// @brief Type trait to check if a type is a std::optional.
+    template <typename> struct is_std_optional : std::false_type
+    {
+    };
+    template <typename T> struct is_std_optional<std::optional<T>> : std::true_type
+    {
+    };
+
     /// @brief Represents a BSON-like field, containing both its type and its value.
     /// This struct is used to build and parse BSON documents in a more type-safe manner
     /// before converting to/from the bsoncxx library's representations.
@@ -259,6 +292,8 @@ namespace QDB
         {
         }
 
+        FieldValue(float val) : type(FieldType::FT_DOUBLE), value(static_cast<double>(val)) {}
+
         FieldValue(const std::vector<uint8_t> &vec) : type(FieldType::FT_BINARY), value(vec) {}
 
         /// @brief Template constructor to automatically handle std::vector<T>.
@@ -282,18 +317,61 @@ namespace QDB
             value = fv_vector;
         }
 
-        template <typename T> FieldValue(const std::map<std::string, T> &map_in) : type(FieldType::FT_OBJECT)
+        /// @brief Template constructor to automatically handle std::set<T>.
+        template <typename T, typename C, typename A> FieldValue(const std::set<T, C, A> &s) : type(FieldType::FT_ARRAY)
+        {
+            std::vector<FieldValue> fv_vector;
+            fv_vector.reserve(s.size());
+            for (const auto &item : s)
+            {
+                if constexpr (has_to_fields<T>::value)
+                {
+                    fv_vector.emplace_back(FieldType::FT_OBJECT, item.to_fields());
+                }
+                else
+                {
+                    fv_vector.emplace_back(item);
+                }
+            }
+            value = fv_vector;
+        }
+
+        /// @brief Template constructor to automatically handle std::optional<T>.
+        template <typename T> FieldValue(const std::optional<T> &opt)
+        {
+            if (opt.has_value())
+            {
+                *this = FieldValue(*opt);
+            }
+            else
+            {
+                type = FieldType::FT_NULL;
+                value = nullptr;
+            }
+        }
+
+        template <typename K, typename V, typename C, typename A> FieldValue(const std::map<K, V, C, A> &map_in) : type(FieldType::FT_OBJECT)
         {
             std::unordered_map<std::string, FieldValue> fv_map;
             for (const auto &[key, item] : map_in)
             {
-                if constexpr (has_to_fields<T>::value)
+                std::string key_str;
+                if constexpr (std::is_same_v<K, std::string>)
                 {
-                    fv_map.emplace(key, FieldValue(FieldType::FT_OBJECT, item.to_fields()));
+                    key_str = key;
                 }
                 else
                 {
-                    fv_map.emplace(key, FieldValue(item));
+                    key_str = std::to_string(key);
+                }
+
+                if constexpr (has_to_fields<V>::value)
+                {
+                    fv_map.emplace(key_str, FieldValue(FieldType::FT_OBJECT, item.to_fields()));
+                }
+                else
+                {
+                    fv_map.emplace(key_str, FieldValue(item));
                 }
             }
             value = fv_map;
@@ -344,8 +422,36 @@ namespace QDB
                 }
                 return result_vector;
             }
+            else if constexpr (std::is_same_v<T, float>)
+            {
+                if (type == FieldType::FT_DOUBLE && std::holds_alternative<double>(value))
+                    return static_cast<float>(std::get<double>(value));
+                if (type == FieldType::FT_INT_32 && std::holds_alternative<int32_t>(value))
+                    return static_cast<float>(std::get<int32_t>(value));
+                return 0.0f;
+            }
+            else if constexpr (is_std_set<T>::value)
+            {
+                using U = typename T::value_type;
+                if (type != FieldType::FT_ARRAY)
+                    return T{};
+                const auto &fv_vector = std::get<std::vector<FieldValue>>(value);
+                T result_set;
+                for (const auto &fv_item : fv_vector)
+                {
+                    result_set.insert(fv_item.as<U>());
+                }
+                return result_set;
+            }
+            else if constexpr (is_std_optional<T>::value)
+            {
+                if (type == FieldType::FT_NULL || type == FieldType::FT_UNDEFINED)
+                    return std::nullopt;
+                return as<typename T::value_type>();
+            }
             else if constexpr (is_std_map<T>::value)
             {
+                using K = typename T::key_type;
                 using V = typename T::mapped_type;
                 if (type != FieldType::FT_OBJECT)
                     return T{};
@@ -353,7 +459,20 @@ namespace QDB
                 T result_map;
                 for (const auto &[k, v] : fv_map)
                 {
-                    result_map[k] = v.as<V>();
+                    if constexpr (std::is_same_v<K, std::string>)
+                    {
+                        result_map[k] = v.as<V>();
+                    }
+                    else if constexpr (std::is_integral_v<K>)
+                    {
+                        try
+                        {
+                            result_map[static_cast<K>(std::stoll(k))] = v.as<V>();
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
                 }
                 return result_map;
             }

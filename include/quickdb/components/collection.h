@@ -607,8 +607,9 @@ namespace QDB
 
         /// @brief Creates a compound index on multiple fields.
         /// @param fields A vector of pairs, where each pair contains the field name and a boolean for ascending order.
+        /// @param unique True to enforce unique constraint.
         /// @return The name of the created index.
-        std::string create_compound_index(const std::vector<std::pair<std::string, bool>> &fields)
+        std::string create_compound_index(const std::vector<std::pair<std::string, bool>> &fields, bool unique = false)
         {
             if (fields.empty())
             {
@@ -621,7 +622,12 @@ namespace QDB
                 {
                     keys.append(bsoncxx::builder::basic::kvp(field_pair.first, field_pair.second ? 1 : -1));
                 }
-                auto result = _collection_handle.indexes().create_one(keys.view());
+                mongocxx::options::index index_opts{};
+                if (unique)
+                {
+                    index_opts.unique(true);
+                }
+                auto result = _collection_handle.indexes().create_one(keys.view(), index_opts);
                 if (result)
                 {
                     return *result;

@@ -84,6 +84,25 @@ namespace QDB
         }
     }
 
+    void Database::with_transaction(std::function<void(mongocxx::client_session &session, mongocxx::client &client)> callback)
+    {
+        auto client = m_pool->acquire();
+        auto session = client->start_session();
+
+        try
+        {
+            session.with_transaction(
+                [&](mongocxx::client_session *callback_session)
+                {
+                    callback(*callback_session, *client);
+                });
+        }
+        catch (const std::exception &e)
+        {
+            throw QDB::Exception("Transaction failed: " + std::string(e.what()));
+        }
+    }
+
     GridFSBucket Database::get_gridfs_bucket(const std::string &db_name, const std::string &bucket_name)
     {
         try

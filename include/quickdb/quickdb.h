@@ -11,9 +11,10 @@
 
 // Use the library's official forward-declaration headers.
 // This avoids re-declaration errors and keeps this header file lightweight.
+#include <mongocxx/client.hpp>
+#include <mongocxx/client_session.hpp>
 #include <mongocxx/instance-fwd.hpp>
 #include <mongocxx/pool-fwd.hpp>
-#include <mongocxx/client_session.hpp>
 
 namespace QDB
 {
@@ -65,6 +66,12 @@ namespace QDB
             return Collection<T>(nullptr, collection_handle);
         }
 
+        template <typename T> Collection<T> get_collection(mongocxx::client &client, const std::string &db_name, const std::string &collection_name)
+        {
+            auto collection_handle = client[db_name][collection_name];
+            return Collection<T>(nullptr, collection_handle);
+        }
+
         /// @brief Executes a series of operations within a transaction.
         ///
         /// This method handles the entire lifecycle of a transaction. It starts a session,
@@ -77,6 +84,8 @@ namespace QDB
         /// session object to be part of the transaction.
         /// @throws QDB::Exception if the transaction fails to start, commit, or abort.
         void with_transaction(std::function<void(mongocxx::client_session &session)> callback);
+
+        void with_transaction(std::function<void(mongocxx::client_session &session, mongocxx::client &client)> callback);
 
         /// @brief The factory method for getting a GridFS bucket handle.
         /// @param db_name The name of the database to use for GridFS.
