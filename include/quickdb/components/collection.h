@@ -30,6 +30,7 @@
 #include <mongocxx/result/delete.hpp>
 #include <mongocxx/result/insert_many.hpp>
 #include <mongocxx/result/insert_one.hpp>
+#include <mongocxx/result/replace_one.hpp>
 #include <mongocxx/result/update.hpp>
 
 // Forward-declare client_session
@@ -270,6 +271,52 @@ namespace QDB
             catch (const std::exception &e)
             {
                 throw QDB::Exception("Failed to update many documents: " + std::string(e.what()));
+            }
+        }
+
+        /// @brief Replaces a single document that matches the filter.
+        /// @param filter_query A Query object defining which document to replace.
+        /// @param replacement The new document to replace the matching document.
+        /// @param options Options for the operation (e.g., upsert).
+        /// @param session An optional session to use for the operation.
+        /// @return The number of documents modified (or 1 if a document was upserted).
+        int64_t replace_one(const Query &filter_query, const T &replacement,
+                            const ReplaceOptions &options = ReplaceOptions{},
+                            std::optional<std::reference_wrapper<mongocxx::client_session>> session = std::nullopt)
+        {
+            try
+            {
+                auto filter = to_bson_doc(filter_query.get_fields());
+                auto replacement_doc = to_bson_doc(replacement.to_fields());
+                auto mongocxx_opts = options.to_mongocxx();
+
+                bsoncxx::v_noabi::stdx::optional<mongocxx::result::replace_one> result;
+                if (session)
+                {
+                    result = _collection_handle.replace_one(session->get(), filter.view(), replacement_doc.view(),
+                                                            mongocxx_opts);
+                }
+                else
+                {
+                    result = _collection_handle.replace_one(filter.view(), replacement_doc.view(), mongocxx_opts);
+                }
+
+                if (result)
+                {
+                    if (result->modified_count() > 0)
+                    {
+                        return result->modified_count();
+                    }
+                    if (result->upserted_id())
+                    {
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            catch (const std::exception &e)
+            {
+                throw QDB::Exception("Failed to replace one document: " + std::string(e.what()));
             }
         }
 

@@ -96,6 +96,7 @@ All CRUD methods accept an optional `mongocxx::client_session` for transaction s
 -   `std::vector<T> find_many(const Query &query, ...)`: Finds all documents matching the query.
 -   `int64_t update_one(const Query &filter, const Update &update, ...)`: Updates the first document matching the filter.
 -   `int64_t update_many(const Query &filter, const Update &update, ...)`: Updates all documents matching the filter.
+-   `int64_t replace_one(const Query &filter, const T &replacement, ...)`: Replaces the first document matching the filter.
 -   `int64_t delete_one(const Query &query, ...)`: Deletes the first document matching the query.
 -   `int64_t delete_many(const Query &query, ...)`: Deletes all documents matching the query.
 -   `int64_t count_documents(const Query &query, ...)`: Counts documents matching the query.
@@ -196,13 +197,34 @@ auto results = order_collection.aggregate<CustomerTotal>(pipeline);
 
 Handles storage and retrieval of large files in MongoDB.
 
+### `QDB::GridFSFileMetadata`
+
+Describes metadata stored in the GridFS `.files` collection:
+
+-   `bsoncxx::oid id`: The file's ObjectId.
+-   `std::string filename`: The stored filename.
+-   `std::int64_t length`: File size in bytes.
+-   `std::int64_t upload_date`: Upload timestamp as milliseconds since the Unix epoch.
+-   `std::string content_type`: MIME content type (stored in `metadata.contentType`).
+
 ### Public Functions
 
--   `bsoncxx::oid upload_from_file(const std::string &filename, const std::string &source_path)`
-    -   **Description**: Uploads a local file to GridFS.
+-   `bsoncxx::oid upload_from_file(const std::string &filename, const std::string &source_path, const std::string &content_type = "")`
+    -   **Description**: Uploads a local file to GridFS, optionally storing `content_type` in file metadata.
+    -   **Returns**: The `ObjectId` of the created file.
+-   `bsoncxx::oid upload_from_buffer(const std::string &filename, const std::vector<std::uint8_t> &buffer, const std::string &content_type = "")`
+    -   **Description**: Uploads an in-memory byte buffer to GridFS, optionally storing `content_type` in file metadata.
     -   **Returns**: The `ObjectId` of the created file.
 -   `void download_to_file(bsoncxx::oid file_id, const std::string &destination_path)`
     -   **Description**: Downloads a file from GridFS to the local filesystem.
+-   `std::vector<std::uint8_t> download_to_buffer(bsoncxx::oid file_id)`
+    -   **Description**: Downloads a file from GridFS into an in-memory byte buffer.
+    -   **Returns**: A `std::vector<std::uint8_t>` containing the file contents.
+-   `std::optional<GridFSFileMetadata> get_file_metadata(bsoncxx::oid file_id)`
+    -   **Description**: Queries the GridFS `.files` collection for metadata matching `file_id`.
+    -   **Returns**: The metadata if found, or `std::nullopt` otherwise.
+-   `static GridFSFileMetadata parse_file_metadata(bsoncxx::document::view doc)`
+    -   **Description**: Parses a GridFS `.files` BSON document view into a `GridFSFileMetadata` struct.
 -   `void delete_file(bsoncxx::oid file_id)`
     -   **Description**: Deletes a file and its chunks from GridFS.
 
@@ -220,6 +242,11 @@ These classes are passed to `Collection` methods to modify their behavior.
 ### QDB::UpdateOptions
 
 -   For `update_one` and `update_many`.
+    -   `upsert(bool)`: If true, creates a new document if no match is found.
+
+### QDB::ReplaceOptions
+
+-   For `replace_one`.
     -   `upsert(bool)`: If true, creates a new document if no match is found.
 
 ### QDB::FindAndModifyOptions

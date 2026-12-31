@@ -8,6 +8,7 @@
 #include <mongocxx/options/find_one_and_delete.hpp>
 #include <mongocxx/options/find_one_and_replace.hpp>
 #include <mongocxx/options/find_one_and_update.hpp>
+#include <mongocxx/options/replace.hpp>
 #include <mongocxx/options/update.hpp>
 #include <optional>
 
@@ -114,6 +115,38 @@ namespace QDB
         mongocxx::options::update to_mongocxx() const
         {
             mongocxx::options::update opts{};
+            if (_upsert.has_value())
+            {
+                opts.upsert(_upsert.value());
+            }
+            return opts;
+        }
+
+    private:
+        /// @brief Optional flag to enable or disable upsert.
+        std::optional<bool> _upsert;
+    };
+
+    /// @brief A class for specifying options for replace operations.
+    class ReplaceOptions
+    {
+    public:
+        ReplaceOptions() = default;
+
+        /// @brief If set to true, a new document is inserted if no document matches the filter.
+        /// @param is_upsert True to enable upsert, false to disable.
+        /// @return A reference to the current object for chaining.
+        ReplaceOptions &upsert(bool is_upsert)
+        {
+            _upsert = is_upsert;
+            return *this;
+        }
+
+        /// @brief Gets the underlying mongocxx::options::replace object.
+        /// @return The configured mongocxx::options::replace object.
+        mongocxx::options::replace to_mongocxx() const
+        {
+            mongocxx::options::replace opts{};
             if (_upsert.has_value())
             {
                 opts.upsert(_upsert.value());
